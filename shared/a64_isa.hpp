@@ -1723,19 +1723,17 @@ GPUVM_HD bool a64_step(A64State& s) {
     return true;
   }
 
-  // SIMD&FP load/store register (S/D scalars): bits 29-27 = 111, bit 26 = 1.
-  if ((inst & 0x3C000000u) == 0x3C000000u) {
+  // SIMD&FP load/store register (B/H/S/D/Q): bits 29-27 = 111, bit 26 = 1.
+  if ((inst & 0x3E000000u) == 0x3C000000u) {
     uint32_t size = (inst >> 30) & 3u;
     uint32_t opc = (inst >> 22) & 3u;
     uint32_t rt = inst & 0x1Fu;
     uint32_t rn = (inst >> 5) & 0x1Fu;
-    bool is_q = (size == 0 && (opc == 2 || opc == 3));
-    bool is_scalar = ((size == 2 || size == 3) && (opc == 0 || opc == 1));
-    if (!is_q && !is_scalar) GV_UNDEF();
-    bool is_d = (size == 3);
-    unsigned nbytes = is_q ? 16u : (is_d ? 8u : 4u);
-    bool is_load = is_q ? (opc == 3) : (opc == 1);
-    unsigned scale = is_q ? 4u : size;
+    unsigned eff = size | ((opc & 2u) << 1); // 0=B 1=H 2=S 3=D 4=Q
+    if (eff > 4u) GV_UNDEF();
+    bool is_store = ((opc & 1u) == 0u);
+    unsigned nbytes = (eff == 4u) ? 16u : (1u << eff);
+    unsigned scale = eff;
     uint64_t base = read_gpr(s, rn, true, true);
     uint64_t addr = base;
     uint64_t access_addr = base;
@@ -1747,7 +1745,6 @@ GPUVM_HD bool a64_step(A64State& s) {
       access_addr = addr;
     } else if (((inst >> 24) & 3u) == 0u && (((inst >> 21) & 1u) == 0u)) {
       uint32_t idx_mode = (inst >> 10) & 3u;
-      if (idx_mode == 2u) GV_UNDEF();
       uint64_t off = sext((inst >> 12) & 0x1FF, 9);
       addr = base + off;
       access_addr = (idx_mode == 1u) ? base : addr;
@@ -1764,8 +1761,8 @@ GPUVM_HD bool a64_step(A64State& s) {
     } else {
       GV_UNDEF();
     }
-    if (is_load) {
-      if (is_q) {
+    if (!is_store) {
+      if (eff == 4u) {
         uint64_t lo = 0, hi = 0;
         if (!mem_read(s, access_addr, 8, lo) || !mem_read(s, access_addr + 8, 8, hi)) {
           GV_FAULT(access_addr);
@@ -1775,17 +1772,17 @@ GPUVM_HD bool a64_step(A64State& s) {
       } else {
         uint64_t raw = 0;
         if (!mem_read(s, access_addr, nbytes, raw)) GV_FAULT(access_addr);
-        s.vlo[rt] = is_d ? raw : (raw & 0xFFFFFFFFULL);
+        s.vlo[rt] = raw & ones(nbytes * 8u);
         s.vhi[rt] = 0;
       }
     } else {
-      if (is_q) {
+      if (eff == 4u) {
         if (!mem_write(s, access_addr, 8, s.vlo[rt]) ||
             !mem_write(s, access_addr + 8, 8, s.vhi[rt])) {
           GV_FAULT(access_addr);
         }
       } else {
-        uint64_t raw = is_d ? s.vlo[rt] : (s.vlo[rt] & 0xFFFFFFFFULL);
+        uint64_t raw = s.vlo[rt] & ones(nbytes * 8u);
         if (!mem_write(s, access_addr, nbytes, raw)) GV_FAULT(access_addr);
       }
     }

@@ -109,11 +109,12 @@ static std::vector<uint8_t> build_dtb(Machine& m, uint64_t ram_size, uint64_t dt
   f.end_node();
 
   f.begin_node("pl011@9000000");
-  f.prop_string("compatible", "arm,pl011");
+  f.prop_strings("compatible", {"arm,pl011", "arm,primecell"});
   f.prop_u32s("reg", {0u, (uint32_t)GPUVM_UART_BASE, 0u, 0x1000u});
   f.prop_u32s("interrupts", {0, (GPUVM_UART_IRQ - 32), 4});
-  f.prop_u32("clocks", 2);
-  f.prop_string("clock-names", "uartclk");
+  f.prop_u32s("clocks", {2u, 2u});
+  f.prop_strings("clock-names", {"uartclk", "apb_pclk"});
+  f.prop_u32("arm,primecell-periphid", 0x00341011u);
   f.end_node();
 
   for (uint32_t i = 0; i < m.vdev_count; ++i) {

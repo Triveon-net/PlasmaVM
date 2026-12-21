@@ -788,11 +788,30 @@ struct Machine {
           offset += d.len;
         }
       }
-    } else if (type == 8) { // FLUSH
+    } else if (type == 4) { // FLUSH
       if (!v.disk_ro && v.disk_fd >= 0) ::fsync(v.disk_fd);
+    } else if (type == 8) { // GET_ID: 20-byte serial number in first data buffer
+      if (data_count >= 1) {
+        const Desc& d = chain[1];
+        if (descriptor_ok(q, d) && d.len >= 20) {
+          char idbuf[20];
+          memset(idbuf, 0, sizeof(idbuf));
+          memcpy(idbuf, "gpuvm-virtio", 12);
+          ram_write_bytes(d.addr, idbuf, 20);
+          total_written = 20;
+        } else {
+          status_val = 1;
+        }
+      } else {
+        status_val = 1;
+      }
     } else {
+      if (!quiet) fprintf(stderr, "virtio-blk: unsupported request type %u\n", type);
       status_val = 2; // UNSUPP
     }
+    if (status_val != 0 && !quiet)
+      fprintf(stderr, "virtio-blk: request type=%u sector=%llu status=%u\n", type,
+              (unsigned long long)sector, status_val);
     if (has_status) ram_write_bytes(status_desc.addr, &status_val, 1);
     virtio_complete(v, q, head, total_written);
   }
