@@ -11,6 +11,11 @@ Hypervisor auf der Host-CPU drumherum emulieren.
 **Endziel:** Eine Ubuntu-ARM64-VM bootet, bekommt per DHCP eine IP, kann ins Netz (ping, DNS, HTTP,
 `apt update && apt install`), läuft stabil, kann herunterfahren/neu starten — „alles funktioniert“.
 
+**Steuerung & Betrieb:** Dazu gibt es ein modernes Webpanel (Dark-Range, an Proxmox angelehnt) mit
+Go/Goravel-Backend und Vanilla HTML/CSS/JS, das das gesamte System überwacht und steuert —
+**clusterfähig**, mit **mehreren GPUs pro Host**. Harte Regel: **Eine VM ist immer an genau eine GPU
+gebunden und darf nie mehr vCPUs nutzen, als diese GPU Cores hat; eine VM läuft nie über mehrere GPUs.**
+
 ### Konkrete Abnahmekriterien für „alles funktioniert“
 
 | Bereich | Test |
@@ -261,6 +266,79 @@ sequenceDiagram
   Host kann jederzeit per Flag pausieren/abbrechen (debuggen, Timeout).
 - **Debug:** Exit-Grund, PC, Registersnapshot, optional Instruktions-Trace-Ring im VRAM.
 
+### 4.8 Multi-GPU & Scheduling-Invariante (hart)
+
+Ein Host kann **mehrere GPUs** haben (z. B. RTX 2060 + weitere Karten). Der Scheduler und das
+API/UI-Modell erzwingen folgende Invarianten, unabhängig von der späteren ISA-Ebene:
+
+1. **Kein Cross-GPU:** Eine VM wird beim Start **genau einer GPU** zugewiesen (Pinning).
+   vCPU-Threads einer VM laufen ausschließlich auf dieser GPU. Kein Striping über GPUs.
+2. **Cap = GPU-Cores:** `vm.vcpus <= gpu.cores` (CUDA-Cores der gewählten GPU). Die VM kann
+   niemals mehr Cores binden als die GPU physisch besitzt. Zusätzlich gilt: die Summe der
+   belegten vCPUs auf einer GPU darf `gpu.cores` nicht überschreiten (Slots exklusiv, kein
+   Overcommit in v1).
+3. **VRAM-Budget:** `vm.vram_mb <= gpu.vram_free_mb` (Guest-RAM-Kopie/Caches im VRAM).
+4. **Durchsetzung an drei Stellen:** Scheduler/Placement (vor Start), API-Validierung
+   (400/409 bei Verletzung), UI (max. vCPU-Auswahl = Cores der GPU, GPU-Wechsel nur im
+   gestoppten Zustand, klare Fehlermeldung).
+5. **Datenmodell:** `Gpu{id, node_id, pci_bus, model, sm_count, cores, vram_total_mb,
+   vram_used_mb, cores_used}`; `VM{id, node_id, gpu_id, vcpus, vram_mb, ...}`. GPU-Inventar
+   wird pro Host erkannt (`nvidia-smi`/NVML; im Dev-Betrieb Mock-Daten).
+6. **GPU-Core-Begriff:** 1 vCPU entspricht 1 CUDA-Thread/Core (vgl. §4.2); `cores` = Anzahl
+   CUDA-Cores der Karte (RTX 2060: 1920 CUDA-Cores, 30 SMs). Der SIMT-Hinweis aus §2.1 bleibt
+   davon unberührt.
+
+### 4.9 Cluster-Architektur
+
+„Clusterfähig“ heißt in v1: mehrere Hosts (Nodes) werden von einer Control Plane verwaltet,
+VMs werden auf Nodes/GPUs platziert, Live-Status und Metriken laufen zentral zusammen, und
+Befehle (Start/Stop/Reboot/Kill, VM anlegen) werden an die richtige Node geroutet.
+
+- **Rollen:** Ein Panel-Binary kann als **Coordinator** (UI + Cluster-Registry + Placement)
+  und/oder **Node-Agent** laufen. Jeder Host mit GPUs betreibt einen Node-Agenten, der das
+  lokale GPU-Inventar, VM-Läufe und Telemetrie hält und die Hypervisor-Prozesse kontrolliert.
+- **Registrierung/Heartbeat:** Node-Agenten melden sich mit Token beim Coordinator an und
+  senden Heartbeats (+ GPU-/VM-Status). Coordinator zeigt Nodes offline/online.
+- **Placement:** Beim VM-Anlegen wählt der Coordinator (oder explizit der User) `node_id` +
+  `gpu_id`; dabei werden §4.8-Invarianten und freie Kapazität geprüft. Läuft die Node nicht
+  oder reicht die GPU-Kapazität nicht, wird abgelehnt. Kein Live-Migration/HA in v1.
+- **Transport:** REST/JSON (Goravel), Live-Telemetrie per SSE (oder Polling als Fallback),
+  Befehle idempotent mit Request-ID; Token-Auth zwischen Coordinator und Agents.
+- **Datenschicht:** Coordinator mit SQLite (Goravel-ORM) für Nodes/GPUs/VMs/Events/Audit;
+  Node-Agent hält seinen Zustand lokal und meldet ihn hoch. Cluster-Transport bleibt
+  austauschbar (später Postgres/NATS/etc. möglich).
+- **Skalierung:** beliebig viele Nodes mit je 1..N GPUs; UI/API adressieren VMs über
+  `node_id + vm_id`, GPU-Ressourcen über `node_id + gpu_id`. Testbar mit mehreren
+  simulierten Nodes/GPUs ohne echte Hardware.
+
+### 4.10 Webpanel / Control Plane
+
+- **Stack:** Go + **Goravel** (Laravel-artig) als Backend; Frontend **ohne React**: pures
+  HTML/CSS/JS (ES-Module), im Goravel-Projekt ausgeliefert. Keine externen CDN-Abhängigkeiten
+  (offline-/Selfhost-freundlich, Open Source).
+- **Look & Feel:** Dark Mode als Standard (wie Proxmox VE: dunkles Grau/Blau, Sidebar links mit
+  Baum `Datacenter → Nodes → VMs / GPUs`, Header mit Node-/Cluster-Status, dichte Tabellen,
+  Karten, farbige Status-Badges, Monospace für Technikdaten). Responsive, aufgeräumt,
+  dezente Akzente; keine reine „Admin-Bootstrap“-Optik.
+- **Funktionen (MVP):**
+  - **Dashboard/Übersicht:** Cluster-Health, Nodes online/offline, GPU-Auslastung (Cores,
+    VRAM, Temperatur/Power soweit verfügbar), laufende VMs, Event-/Task-Log.
+  - **Node-Ansicht:** GPU-Liste mit Modell, Cores gesamt/belegt, VRAM, zugeordnete VMs.
+  - **VM-Ansicht:** Status (stopped/running/paused/error), zugewiesene GPU, vCPUs, RAM,
+    Netzwerk, Konsolen-Platzhalter (später Seriell-Konsole), Aktionen Start/Stop/Reboot/Kill,
+    VM anlegen/bearbeiten/löschen mit GPU-/vCPU-Validierung.
+  - **Monitoring:** Live-Metriken pro Node/GPU/VM (Cores belegt, VRAM, Exit-/IRQ-Raten,
+    Guest-MIPS sobald Hypervisor existiert) via SSE/Periodic-Refresh; Sparkline-Charts in
+    Vanilla JS/Canvas.
+  - **Events/Tasks:** laufende und abgeschlossene Aktionen mit Status/Fehlernachricht
+    (Proxmox-artige Task-Liste).
+  - **Auth:** einfacher Login (Session/Token), Rollen Admin/Operator/Viewer; CSRF-Schutz.
+  - **Cluster-Ansicht:** Nodes hinzufügen/entfernen, online/offline, Placement-Vorschau.
+- **Umsetzungsreihenfolge:** Zuerst Panel + Control Plane mit Mock-/Sim-Daten (mehrere Nodes,
+  mehrere GPUs, Platzhalter-VMs) und funktionierender Scheduler-Invariante; danach andocken an
+  den echten Hypervisor (Node-Agent startet/überwacht `gpuvm`-Prozesse, Telemetrie aus dem
+  GPU-Control-Block).
+
 ---
 
 ## 5. ISA-Umfang (AArch64, ARMv8.0-A)
@@ -325,6 +403,13 @@ crasht der Guest). AArch32 (32-bit) ist **nicht** geplant; Ubuntu-ARM64-Userland
 GPUVM/
   PLAN.md
   CMakeLists.txt
+  panel/                  # Go + Goravel Control Plane & Webpanel
+    app/                  # HTTP-Controller, Services, Models (Node, GPU, VM, Event)
+    routes/               # Web/API-Routen
+    resources/            # Frontend: HTML/CSS/JS (Vanilla, Dark Mode)
+    nodeagent/            # Node-Agent: GPU-Inventar, Heartbeat, lokale VM-Steuerung
+    scheduler/            # Placement + harte Single-GPU/Cores-Invariante
+    tests/                # Scheduler-/API-Invariantentests
   host/
     main.cpp              # CLI, VM-Lifecycle
     memory.{h,cpp}        # pinned RAM, Mapping, Page-Cache-Sync
@@ -371,12 +456,13 @@ GPUVM/
 | Phase | Inhalt | Akzeptanz | Aufwand (grob) |
 |---|---|---|---|
 | **0** | Scaffold, Toolchain, CPU-Referenz-Interpreter (A64-Integer-Subset), QEMU-Oracle-Harness | Differenztests grün für Basis-ALU/Branches/Loads | 1–2 Wochen |
+| **P** | **Control Plane & Webpanel (Goravel + Vanilla Frontend):** Cluster-Registry, Multi-GPU-Inventar, VM-Lifecycle/Placement, harte Single-GPU-/Cores-Invariante, Events/Tasks, Auth, Dark-Mode-UI; Mock-/Sim-Node-Agent | Panel läuft auf §4.10, mehrere simulierte Nodes/GPUs sichtbar, VM-Start mit `vcpus > gpu.cores` oder GPU-Wechsel wird abgelehnt, Invariantentests grün | 2–3 Wochen (früh, parallel zu Phase 1) |
 | **1** | GPU-Kernel: 1 Thread, Registerfile, Basis-ALU/Branches/Loads direkt über Zero-Copy-Host-RAM; persistentes Kernel + Control-Block; **Benchmark** | Bare-metal-Programm auf GPU reproduziert erwartetes Ergebnis; **gemessene MIPS/PCIe-Latenz** vorliegen | 2–3 Wochen |
 | **2** | Vollständiges A64-Integer-Set + Exclusives + FP/NEON; Decoded-Block-Cache + VRAM-Page-Cache; Differential-Fuzzing (QEMU + CPU-Ref + RISU) | Hohe Instruktionsabdeckung, Fuzz über Nacht ohne Diff; Performance-Zahlen mit Cache | 3–5 Wochen |
 | **3** | Guest-Exceptions, MMU/Soft-TLB, GIC/Timer, PL011, PSCI; bare-metal-Test-OS; Linux-Kernel bis `init` | Linux bootet bis Userspace (initramfs) auf GPU | 3–5 Wochen |
 | **4** | virtio-blk/net/rng/console, DTB, Ubuntu-Base-Rootfs, TAP/NAT/DHCP | Ubuntu bootet bis Login, `apt update` läuft | 2–4 Wochen |
 | **5** | Härtung „alles funktioniert“, Testmatrix, Stabilität, Reboot/Shutdown, Zeit/Entropie, Benchmarks | §1-Checkliste komplett grün; `docs/findings.md` mit Zahlen | 2–3 Wochen |
-| **6 (optional)** | NVRTC-JIT/Block-Specialization, GICv3, SMP (32 vCPUs/Warp), UEFI-Boot, Snapshot/Debug | nach Phase 1–5 entscheiden | offen |
+| **6 (optional)** | NVRTC-JIT/Block-Specialization, GICv3, SMP (32 vCPUs/Warp), UEFI-Boot, Snapshot/Debug; echte Node-Agent-Anbindung an Hypervisor-Prozesse, Cluster-Härtung | nach Phase 1–5 entscheiden | offen |
 
 **Kill-/Pivot-Kriterien (früh und ehrlich):**
 
@@ -404,6 +490,10 @@ GPUVM/
 5. **VM-Testmatrix** aus §1, skriptbar (`tests/boot/run_acceptance.sh`), inkl.
    Netzwerk-Namespace auf Host für sauberes TAP/NAT.
 6. **Regression:** Jeder gefundene Bug wird ein Test; Fuzz-Runs laufen reproduzierbar mit Seed.
+7. **Control-Plane-/Scheduler-Tests:** API- und Unit-Tests für die harten Regeln aus §4.8:
+   `vcpus > gpu.cores` → Ablehnung (409/422), `gpu_id` gehört nicht zu `node_id` → Ablehnung,
+   GPU-Wechsel bei laufender VM → Ablehnung, Summe belegter Cores > `gpu.cores` → Ablehnung,
+   keine VM über zwei GPUs. Zusätzlich Cluster-Tests mit mehreren Mock-Nodes/GPUs.
 
 ---
 
@@ -446,6 +536,9 @@ fällen wir nach Phase 1/2 anhand der gemessenen Zahlen, nicht aus dem Bauch.
 ## 12. Nicht-Ziele (v1)
 
 - x86-Emulation, AArch32, ARMv9/SVE/SME, LSE/Crypto als Pflicht.
+- **VM über mehrere GPUs** (verbal verboten, siehe §4.8) und **Overcommit von GPU-Cores** in v1.
+- Cluster-HA/Auto-Failover, Live-Migration, verteilter Konsens (Raft o. ä.) — nicht in v1;
+  Cluster v1 = zentrale Registry + Node-Agents + Placement.
 - SMP im Guest (1 vCPU laut Vorgabe; 32-vCPU-Warp-Packing ist Option Phase 6).
 - UEFI/SecureBoot/GRUB (direkter Kernel-Boot zuerst), GUI, GPU-Passthrough in den Guest.
 - Snapshots, Live-Migration, verschachtelte Virtualisierung.
@@ -470,6 +563,6 @@ fällen wir nach Phase 1/2 anhand der gemessenen Zahlen, nicht aus dem Bauch.
 
 ---
 
-*Status: Plan steht, kein Code geschrieben. Nach Freigabe starten wir mit Phase 0
-(Scaffold + CPU-Referenz-Interpreter + QEMU-Differential-Harness) und Phase 1 (GPU-Basis-
-Interpreter + erste Performance-Messung).*
+*Status: Plan steht (inkl. Webpanel, Cluster, Multi-GPU-Invariante); Git-Repo mit `main` initialisiert,
+alle Änderungen werden committet. Als Nächstes: Phase P (Goravel-Control-Plane + Dark-Mode-Panel)
+und parallel Phase 0 (Scaffold + CPU-Referenz-Interpreter + QEMU-Differential-Harness).*
