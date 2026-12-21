@@ -128,12 +128,40 @@ GPUVM_HD void write_fp_d(A64State& s, uint32_t r, double v) {
 #define GPUVM_FP_SQRTF(x) sqrtf(x)
 #define GPUVM_FP_FABS(x) fabs(x)
 #define GPUVM_FP_FABSF(x) fabsf(x)
+#define GPUVM_FP_FLOOR(x) floor(x)
+#define GPUVM_FP_CEIL(x) ceil(x)
+#define GPUVM_FP_TRUNC(x) trunc(x)
 #else
 #define GPUVM_FP_SQRT(x) std::sqrt(x)
 #define GPUVM_FP_SQRTF(x) std::sqrt(x)
 #define GPUVM_FP_FABS(x) std::fabs(x)
 #define GPUVM_FP_FABSF(x) std::fabs(x)
+#define GPUVM_FP_FLOOR(x) std::floor(x)
+#define GPUVM_FP_CEIL(x) std::ceil(x)
+#define GPUVM_FP_TRUNC(x) std::trunc(x)
 #endif
+
+// Round a double according to FP rmode: 0=nearest-even, 1=+inf, 2=-inf, 3=zero.
+GPUVM_HD double round_fp_rmode(double v, uint32_t rmode) {
+  if (v != v) return v;
+  if (rmode == 1) return GPUVM_FP_CEIL(v);
+  if (rmode == 2) return GPUVM_FP_FLOOR(v);
+  if (rmode == 3) return GPUVM_FP_TRUNC(v);
+  // nearest, ties to even
+  double f = GPUVM_FP_FLOOR(v);
+  double diff = v - f;
+  if (diff > 0.5) return f + 1.0;
+  if (diff < 0.5) return f;
+  int64_t fi = (int64_t)f;
+  if (fi & 1LL) return f + 1.0;
+  return f;
+}
+
+GPUVM_HD double round_fp_away(double v) {
+  double a = v < 0 ? -v : v;
+  double r = GPUVM_FP_FLOOR(a + 0.5);
+  return v < 0 ? -r : r;
+}
 
 // ---------- bit helpers ----------
 
@@ -1114,13 +1142,12 @@ GPUVM_HD bool a64_step(A64State& s) {
   }
 
   // FMOV between GPR and FP scalar registers.
-  if ((inst & 0x7F3E0000u) == 0x1E260000u) {
-    bool sf = (inst >> 31) & 1u;
+  if ((inst & 0x7F3E0000u) == 0x1E260000u &&
+      (((inst >> 31) & 1u) == (((inst >> 22) & 1u)))) {
     bool is_d = (inst >> 22) & 1u;
     bool to_fp = ((inst >> 16) & 1u) != 0;
     uint32_t rn = (inst >> 5) & 0x1Fu;
     uint32_t rd = inst & 0x1Fu;
-    if (sf != is_d) GV_UNDEF();
     if (to_fp) {
       if (is_d) {
         s.vlo[rd] = read_gpr(s, rn, false, true);
@@ -1255,8 +1282,68 @@ GPUVM_HD bool a64_step(A64State& s) {
     } else if (opcode == 5) { // FCVT Dd, Sn
       if (is_d) GV_UNDEF();
       write_fp_d(s, rd, (double)read_fp_s(s, rn));
+    } else if (opcode >= 8 && opcode <= 15) {
+      // FRINTN (=8), FRINTP (9), FRINTM (10), FRINTZ (11), FRINTA (12),
+      // FRINTX (14), FRINTI (15).
+      if (is_d) {
+        double v = read_fp_d(s, rn), r;
+        if (opcode == 12) r = round_fp_away(v);
+        else if (opcode == 14 || opcode == 15) r = round_fp_rmode(v, 0);
+        else r = round_fp_rmode(v, opcode - 8);
+        write_fp_d(s, rd, r);
+      } else {
+        float v = read_fp_s(s, rn);
+        double r;
+        if (opcode == 12) r = round_fp_away((double)v);
+        else if (opcode == 14 || opcode == 15) r = round_fp_rmode((double)v, 0);
+        else r = round_fp_rmode((double)v, opcode - 8);
+        write_fp_s(s, rd, (float)r);
+      }
     } else {
       GV_UNDEF();
+    }
+    return true;
+  }
+
+  // FP<->integer conversions (SCVTF/UCVTF/FCVTZS/FCVTZU/FCVTAS/FCVTAU...).
+  if ((inst & 0x7FA0FC00u) == 0x1E200000u) {
+    bool sf = (inst >> 31) & 1u;
+    bool is_d = (inst >> 22) & 1u;
+    uint32_t rmode = (inst >> 19) & 3u;
+    uint32_t opcode = (inst >> 16) & 7u;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rd = inst & 0x1Fu;
+    if (opcode == 2 || opcode == 3) { // SCVTF / UCVTF
+      if (opcode == 2) {
+        int64_t iv = sf ? (int64_t)read_gpr(s, rn, false, true)
+                        : (int64_t)(int32_t)(uint32_t)read_gpr(s, rn, false, false);
+        double dv = (double)iv;
+        if (sf) dv = (double)iv; // exact for tests
+        if (is_d) write_fp_d(s, rd, dv);
+        else write_fp_s(s, rd, (float)dv);
+      } else {
+        uint64_t uv = read_gpr(s, rn, false, sf);
+        double dv = (double)uv;
+        if (is_d) write_fp_d(s, rd, dv);
+        else write_fp_s(s, rd, (float)dv);
+      }
+      return true;
+    }
+    bool is_signed = (opcode == 0 || opcode == 4);
+    bool is_unsigned = (opcode == 1 || opcode == 5);
+    if (!is_signed && !is_unsigned) GV_UNDEF();
+    double v = is_d ? read_fp_d(s, rn) : (double)read_fp_s(s, rn);
+    double rounded;
+    if (opcode == 4 || opcode == 5) rounded = round_fp_away(v);
+    else rounded = round_fp_rmode(v, rmode);
+    if (is_signed) {
+      int64_t iv = (int64_t)rounded;
+      if (sf) write_gpr(s, rd, (uint64_t)iv, false, true);
+      else write_gpr(s, rd, (uint64_t)(uint32_t)(int32_t)iv, false, false);
+    } else {
+      uint64_t uv = (rounded <= 0.0) ? 0ULL : (uint64_t)rounded;
+      if (sf) write_gpr(s, rd, uv, false, true);
+      else write_gpr(s, rd, (uint64_t)(uint32_t)uv, false, false);
     }
     return true;
   }

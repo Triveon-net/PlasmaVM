@@ -97,6 +97,7 @@ run_case mem
 run_case branch
 run_case exclusives
 run_case fp
+run_case fpconv
 if [ "${SKIP_BENCH:-0}" != "1" ]; then
   run_case bench
 fi

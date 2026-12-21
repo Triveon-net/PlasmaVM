@@ -18,12 +18,14 @@ Measured on the development host: AMD A8-6600K, 31 GB RAM, NVIDIA GeForce RTX 20
   - `--cache=vram`: guest RAM mirrored in VRAM, flushed back to canonical host RAM
     on syscall/trap boundaries.
   - `--cache=zero-copy`: guest RAM accessed directly through mapped pinned host RAM.
-- Differential tests (`tests/isa/*.S`): smoke, ALU, memory, branches, exclusives, FP, benchmark.
-  All seven match QEMU stdout byte-for-byte on CPU reference and on GPU in both cache modes.
+- Differential tests (`tests/isa/*.S`): smoke, ALU, memory, branches, exclusives, FP,
+  FP conversion/rounding, benchmark. All eight match QEMU stdout byte-for-byte on CPU
+  reference and on GPU in both cache modes.
 - Phase 2 additions (partial): exclusive monitors/atomics (LDXR/STXR/LDAXR/STLXR for
   byte/half/word/double, CLREX, LDAR/STLR) and a scalar FP subset (LDR/STR S/D incl.
   offsets/writeback, FMOV GPR<->FP, FADD/FSUB/FMUL/FDIV, FMADD/FMSUB/FNMADD/FNMSUB,
-  FNEG/FABS/FSQRT, FCMP/FCSEL, FCVT S<->D, FMAX/FMIN/FMAXNM/FMINNM, FP literals).
+  FNEG/FABS/FSQRT, FCMP/FCSEL, FCVT S<->D, FMAX/FMIN/FMAXNM/FMINNM, FP literals,
+  FP<->integer conversions SCVTF/UCVTF/FCVTZS/ZU/AS/AU/NS, FRINTN/P/M/Z/A/X/I).
 
 ## Performance (bench.S: 5,000,015 guest instructions, register-heavy loop)
 
