@@ -123,6 +123,25 @@ GPUVM_HD void write_fp_d(A64State& s, uint32_t r, double v) {
   s.vhi[r] = 0;
 }
 
+GPUVM_HD uint64_t vec_get_lane(const A64State& s, uint32_t reg, unsigned lane, unsigned bits) {
+  unsigned offset = lane * bits;
+  uint64_t mask = (bits >= 64) ? ~0ULL : ((1ULL << bits) - 1ULL);
+  if (offset < 64) return (s.vlo[reg] >> offset) & mask;
+  return (s.vhi[reg] >> (offset - 64)) & mask;
+}
+
+GPUVM_HD void vec_set_lane(A64State& s, uint32_t reg, unsigned lane, unsigned bits, uint64_t v) {
+  unsigned offset = lane * bits;
+  uint64_t mask = (bits >= 64) ? ~0ULL : ((1ULL << bits) - 1ULL);
+  v &= mask;
+  if (offset < 64) {
+    s.vlo[reg] = (s.vlo[reg] & ~(mask << offset)) | (v << offset);
+  } else {
+    unsigned sh = offset - 64;
+    s.vhi[reg] = (s.vhi[reg] & ~(mask << sh)) | (v << sh);
+  }
+}
+
 #if defined(__CUDACC__)
 #define GPUVM_FP_SQRT(x) sqrt(x)
 #define GPUVM_FP_SQRTF(x) sqrtf(x)
@@ -1013,10 +1032,13 @@ GPUVM_HD bool a64_step(A64State& s) {
     uint32_t opc = (inst >> 22) & 3u;
     uint32_t rt = inst & 0x1Fu;
     uint32_t rn = (inst >> 5) & 0x1Fu;
-    if (!((size == 2 || size == 3) && (opc == 0 || opc == 1))) GV_UNDEF();
+    bool is_q = (size == 0 && (opc == 2 || opc == 3));
+    bool is_scalar = ((size == 2 || size == 3) && (opc == 0 || opc == 1));
+    if (!is_q && !is_scalar) GV_UNDEF();
     bool is_d = (size == 3);
-    unsigned nbytes = is_d ? 8u : 4u;
-    bool is_load = (opc == 1);
+    unsigned nbytes = is_q ? 16u : (is_d ? 8u : 4u);
+    bool is_load = is_q ? (opc == 3) : (opc == 1);
+    unsigned scale = is_q ? 4u : size;
     uint64_t base = read_gpr(s, rn, true, true);
     uint64_t addr = base;
     uint64_t access_addr = base;
@@ -1024,7 +1046,7 @@ GPUVM_HD bool a64_step(A64State& s) {
     uint64_t wb_val = base;
     if (((inst >> 24) & 3u) == 1u) {
       uint64_t imm12 = (inst >> 10) & 0xFFFu;
-      addr = base + (imm12 << size);
+      addr = base + (imm12 << scale);
       access_addr = addr;
     } else if (((inst >> 24) & 3u) == 0u && (((inst >> 21) & 1u) == 0u)) {
       uint32_t idx_mode = (inst >> 10) & 3u;
@@ -1039,20 +1061,36 @@ GPUVM_HD bool a64_step(A64State& s) {
       uint32_t option = (inst >> 13) & 7u;
       bool scaled = ((inst >> 12) & 1u) != 0;
       uint64_t idx = extend_value(read_gpr(s, rm, false, true), option, true);
-      if (scaled) idx <<= size;
+      if (scaled) idx <<= scale;
       addr = base + idx;
       access_addr = addr;
     } else {
       GV_UNDEF();
     }
     if (is_load) {
-      uint64_t raw = 0;
-      if (!mem_read(s, access_addr, nbytes, raw)) GV_FAULT(access_addr);
-      s.vlo[rt] = is_d ? raw : (raw & 0xFFFFFFFFULL);
-      s.vhi[rt] = 0;
+      if (is_q) {
+        uint64_t lo = 0, hi = 0;
+        if (!mem_read(s, access_addr, 8, lo) || !mem_read(s, access_addr + 8, 8, hi)) {
+          GV_FAULT(access_addr);
+        }
+        s.vlo[rt] = lo;
+        s.vhi[rt] = hi;
+      } else {
+        uint64_t raw = 0;
+        if (!mem_read(s, access_addr, nbytes, raw)) GV_FAULT(access_addr);
+        s.vlo[rt] = is_d ? raw : (raw & 0xFFFFFFFFULL);
+        s.vhi[rt] = 0;
+      }
     } else {
-      uint64_t raw = is_d ? s.vlo[rt] : (s.vlo[rt] & 0xFFFFFFFFULL);
-      if (!mem_write(s, access_addr, nbytes, raw)) GV_FAULT(access_addr);
+      if (is_q) {
+        if (!mem_write(s, access_addr, 8, s.vlo[rt]) ||
+            !mem_write(s, access_addr + 8, 8, s.vhi[rt])) {
+          GV_FAULT(access_addr);
+        }
+      } else {
+        uint64_t raw = is_d ? s.vlo[rt] : (s.vlo[rt] & 0xFFFFFFFFULL);
+        if (!mem_write(s, access_addr, nbytes, raw)) GV_FAULT(access_addr);
+      }
     }
     if (writeback) write_gpr(s, rn, wb_val, true, true);
     return true;
@@ -1346,6 +1384,46 @@ GPUVM_HD bool a64_step(A64State& s) {
       else write_gpr(s, rd, (uint64_t)(uint32_t)uv, false, false);
     }
     return true;
+  }
+
+  // Advanced SIMD three same: vector add/sub and logical operations.
+  if (((inst >> 24) & 0x1Fu) == 0x0Eu && (((inst >> 30) & 1u) != 0u) &&
+      (((inst >> 21) & 1u) != 0u) && (((inst >> 10) & 1u) != 0u)) {
+    bool U = ((inst >> 29) & 1u) != 0;
+    uint32_t opcode = (inst >> 11) & 0x1Fu;
+    uint32_t rm = (inst >> 16) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rd = inst & 0x1Fu;
+    if (opcode == 0x10u) { // ADD / SUB (vector)
+      uint32_t size = (inst >> 22) & 3u;
+      unsigned bits = 8u << size;
+      unsigned lanes = 128u / bits;
+      uint64_t mask = ones(bits);
+      for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t a = vec_get_lane(s, rn, i, bits);
+        uint64_t b = vec_get_lane(s, rm, i, bits);
+        uint64_t r = U ? ((a - b) & mask) : ((a + b) & mask);
+        vec_set_lane(s, rd, i, bits, r);
+      }
+      return true;
+    }
+    if (opcode == 0x03u) { // AND / ORR / EOR / BIC
+      bool b23 = ((inst >> 23) & 1u) != 0;
+      if (U && b23) {
+        s.vlo[rd] = s.vlo[rn] & ~s.vlo[rm];
+        s.vhi[rd] = s.vhi[rn] & ~s.vhi[rm];
+      } else if (U) {
+        s.vlo[rd] = s.vlo[rn] ^ s.vlo[rm];
+        s.vhi[rd] = s.vhi[rn] ^ s.vhi[rm];
+      } else if (b23) {
+        s.vlo[rd] = s.vlo[rn] | s.vlo[rm];
+        s.vhi[rd] = s.vhi[rn] | s.vhi[rm];
+      } else {
+        s.vlo[rd] = s.vlo[rn] & s.vlo[rm];
+        s.vhi[rd] = s.vhi[rn] & s.vhi[rm];
+      }
+      return true;
+    }
   }
 
   GV_UNDEF();
