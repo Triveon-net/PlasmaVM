@@ -40,7 +40,10 @@ __global__ void vcpu_run_kernel(gpuvm::A64State* states, int num_vcpus, uint64_t
   while (steps < max_steps) {
     bool cont = gpuvm::a64_step(s);
     ++steps;
-    if (!cont) break;
+    if (!cont) {
+      if (s.sys_mode && s.trap == gpuvm::TRAP_NONE) continue; // exception delivered
+      break;
+    }
   }
   states[idx] = s;
   steps_done[idx] = steps;

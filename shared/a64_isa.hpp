@@ -27,6 +27,12 @@ enum TrapReason : uint32_t {
   TRAP_HLT = 3,
   TRAP_UNDEFINED = 4,
   TRAP_MEMFAULT = 5,
+  TRAP_MMIO = 6,
+  TRAP_WFI = 7,
+  TRAP_HVC = 8,
+  TRAP_SMC = 9,
+  // Internal sentinel: a guest exception was delivered; caller must not trap.
+  TRAP_EXC_HANDLED = 10,
 };
 
 struct A64State {
@@ -52,6 +58,49 @@ struct A64State {
   uint32_t fpsr;
   uint64_t tpidr_el0;
   uint64_t tpidrro_el0;
+
+  // ---------- system emulation state (used when sys_mode != 0) ----------
+  // EL0/EL1, exceptions, MMU, arch timer, GIC-trap plumbing.
+  uint32_t sys_mode;
+  uint32_t el;       // current exception level (0 or 1)
+  uint32_t sp_sel;   // 0 = SP_EL0, 1 = SP_EL1 when el == 1
+  uint32_t daif;     // mask bits: D=8, A=4, I=2, F=1 (PSTATE bits 9:6)
+  uint64_t sp_el0;
+  uint64_t sp_el1;
+  uint64_t elr_el1;
+  uint64_t spsr_el1;
+  uint64_t esr_el1;
+  uint64_t far_el1;
+  uint64_t par_el1;
+  uint64_t vbar_el1;
+  uint64_t sctlr_el1;
+  uint64_t ttbr0_el1;
+  uint64_t ttbr1_el1;
+  uint64_t tcr_el1;
+  uint64_t mair_el1;
+  uint64_t tpidr_el1;
+  uint64_t cpacr_el1;
+  uint64_t cntfrq_el0;
+  uint64_t cntp_cval_el0;
+  uint64_t cntv_cval_el0;
+  uint64_t cntkctl_el1;
+  uint64_t cntpct;   // host-updated physical/virtual counter value
+  uint32_t cntp_ctl_el0;
+  uint32_t cntv_ctl_el0;
+  // Interrupt line and MMIO trap handshake with the host/device model.
+  uint32_t irq_line;
+  uint32_t mmio_done;
+  uint32_t mmio_write;
+  uint32_t mmio_size;
+  uint64_t mmio_va;
+  uint64_t mmio_pa;
+  uint64_t mmio_val;
+  uint64_t mmio_rdata;
+  // Debug/trace breadcrumbs.
+  uint64_t insn_pc;
+  uint64_t undef_pc;
+  uint32_t undef_inst;
+  uint64_t undef_count;
 };
 
 GPUVM_HD void a64_init(A64State& s) {
@@ -76,6 +125,44 @@ GPUVM_HD void a64_init(A64State& s) {
   s.fpsr = 0;
   s.tpidr_el0 = 0;
   s.tpidrro_el0 = 0;
+  s.sys_mode = 0;
+  s.el = 0;
+  s.sp_sel = 0;
+  s.daif = 0;
+  s.sp_el0 = 0;
+  s.sp_el1 = 0;
+  s.elr_el1 = 0;
+  s.spsr_el1 = 0;
+  s.esr_el1 = 0;
+  s.far_el1 = 0;
+  s.par_el1 = 0;
+  s.vbar_el1 = 0;
+  s.sctlr_el1 = 0;
+  s.ttbr0_el1 = 0;
+  s.ttbr1_el1 = 0;
+  s.tcr_el1 = 0;
+  s.mair_el1 = 0;
+  s.tpidr_el1 = 0;
+  s.cpacr_el1 = 0;
+  s.cntfrq_el0 = 62500000ULL;
+  s.cntp_cval_el0 = 0;
+  s.cntv_cval_el0 = 0;
+  s.cntkctl_el1 = 0;
+  s.cntpct = 0;
+  s.cntp_ctl_el0 = 0;
+  s.cntv_ctl_el0 = 0;
+  s.irq_line = 0;
+  s.mmio_done = 0;
+  s.mmio_write = 0;
+  s.mmio_size = 0;
+  s.mmio_va = 0;
+  s.mmio_pa = 0;
+  s.mmio_val = 0;
+  s.mmio_rdata = 0;
+  s.insn_pc = 0;
+  s.undef_pc = 0;
+  s.undef_inst = 0;
+  s.undef_count = 0;
 }
 
 // ---------- scalar FP helpers ----------
@@ -261,12 +348,17 @@ GPUVM_HD uint64_t replicate_bits(uint64_t elem, unsigned esize, unsigned width) 
   return res & ones(width);
 }
 
-// ---------- memory ----------
+// ---------- physical memory access ----------
 
-GPUVM_HD bool mem_read(const A64State& s, uint64_t addr, unsigned size, uint64_t& out) {
-  if (!s.ram || addr < s.ram_base) return false;
-  uint64_t off = addr - s.ram_base;
-  if (off > s.ram_size || s.ram_size - off < size) return false;
+GPUVM_HD bool pa_in_ram(const A64State& s, uint64_t pa, unsigned size) {
+  if (!s.ram || pa < s.ram_base) return false;
+  uint64_t off = pa - s.ram_base;
+  return off <= s.ram_size && s.ram_size - off >= size;
+}
+
+GPUVM_HD bool pa_read(const A64State& s, uint64_t pa, unsigned size, uint64_t& out) {
+  if (!pa_in_ram(s, pa, size)) return false;
+  uint64_t off = pa - s.ram_base;
   uint64_t v = 0;
   for (unsigned i = 0; i < size; ++i) {
     v |= (uint64_t)s.ram[off + i] << (8 * i);
@@ -275,14 +367,264 @@ GPUVM_HD bool mem_read(const A64State& s, uint64_t addr, unsigned size, uint64_t
   return true;
 }
 
-GPUVM_HD bool mem_write(A64State& s, uint64_t addr, unsigned size, uint64_t v) {
-  if (!s.ram || addr < s.ram_base) return false;
-  uint64_t off = addr - s.ram_base;
-  if (off > s.ram_size || s.ram_size - off < size) return false;
+GPUVM_HD bool pa_write(A64State& s, uint64_t pa, unsigned size, uint64_t v) {
+  if (!pa_in_ram(s, pa, size)) return false;
+  uint64_t off = pa - s.ram_base;
   for (unsigned i = 0; i < size; ++i) {
     s.ram[off + i] = (uint8_t)((v >> (8 * i)) & 0xFF);
   }
   return true;
+}
+
+// ---------- exception model (EL0/EL1) ----------
+
+GPUVM_HD uint64_t read_sp(const A64State& s) {
+  if (!s.sys_mode) return s.sp;
+  if (s.el != 0 && s.sp_sel) return s.sp_el1;
+  return s.sp_el0;
+}
+
+GPUVM_HD void write_sp(A64State& s, uint64_t v) {
+  if (!s.sys_mode) {
+    s.sp = v;
+    return;
+  }
+  if (s.el != 0 && s.sp_sel) s.sp_el1 = v;
+  else s.sp_el0 = v;
+}
+
+GPUVM_HD uint32_t pstate_bits(const A64State& s) {
+  uint32_t m = (s.el == 0) ? 0u : (s.sp_sel ? 5u : 4u);
+  return ((s.nzcv & 0xFu) << 28) | ((s.daif & 0xFu) << 6) | m;
+}
+
+GPUVM_HD void restore_daif_spsr(A64State& s, uint32_t spsr) {
+  s.nzcv = (spsr >> 28) & 0xFu;
+  s.daif = (spsr >> 6) & 0xFu;
+}
+
+// Deliver a synchronous/IRQ exception to EL1. vec_type: 0 sync, 0x80 IRQ,
+// 0x100 FIQ, 0x180 SError. Uses current EL/SP selection for the vector offset.
+GPUVM_HD void a64_deliver(A64State& s, uint32_t vec_type, uint32_t esr, uint64_t far,
+                          uint64_t elr) {
+  bool from_el0 = (s.el == 0);
+  uint32_t off = from_el0 ? 0x400u : (s.sp_sel ? 0x200u : 0x000u);
+  s.spsr_el1 = pstate_bits(s);
+  s.elr_el1 = elr;
+  s.esr_el1 = esr;
+  s.far_el1 = far;
+  s.el = 1;
+  s.sp_sel = 1;
+  s.daif = 0xFu;
+  s.pc = (s.vbar_el1 & ~0x7FFULL) + off + vec_type;
+}
+
+GPUVM_HD uint32_t sas_code(unsigned size) {
+  if (size >= 8) return 3u;
+  if (size >= 4) return 2u;
+  if (size >= 2) return 1u;
+  return 0u;
+}
+
+GPUVM_HD void a64_data_abort(A64State& s, uint64_t va, unsigned size, bool write,
+                             uint32_t dfsc) {
+  uint32_t ec = (s.el == 0) ? 0x24u : 0x25u;
+  uint32_t esr = (ec << 26) | (1u << 25) | (sas_code(size) << 22) |
+                 (write ? 0x40u : 0u) | (dfsc & 0x3Fu);
+  a64_deliver(s, 0, esr, va, s.insn_pc);
+}
+
+// Stage-1 translation, AArch64 4 KiB granule, 4-level walk, 48-bit PA.
+// Returns false and sets dfsc on translation/access/permission faults.
+GPUVM_HD bool a64_translate(A64State& s, uint64_t va, bool write, bool fetch,
+                            uint64_t& pa, uint32_t& dfsc) {
+  if ((s.sctlr_el1 & 1ULL) == 0) {
+    pa = va;
+    return true;
+  }
+  uint64_t tcr = s.tcr_el1;
+  uint32_t t0sz = (uint32_t)(tcr & 0x3Fu);
+  uint32_t t1sz = (uint32_t)((tcr >> 16) & 0x3Fu);
+  bool upper;
+  if (t0sz >= 64) {
+    upper = true;
+  } else if (t0sz == 0) {
+    upper = false;
+  } else {
+    upper = (va >> (64 - t0sz)) != 0;
+  }
+  uint32_t sz = upper ? t1sz : t0sz;
+  if (upper && ((tcr >> 23) & 1u)) { dfsc = 0x04u; return false; } // EPD1
+  if (!upper && ((tcr >> 7) & 1u)) { dfsc = 0x04u; return false; }  // EPD0
+  // TBI0 / TBI1: ignore the top byte for translation.
+  if (!upper && ((tcr >> 37) & 1u)) va &= 0x00FFFFFFFFFFFFFFULL;
+  if (upper && ((tcr >> 38) & 1u)) va &= 0x00FFFFFFFFFFFFFFULL;
+  if (((tcr >> 14) & 3u) != 0 && !upper) {
+    // TG0 must be 4 KiB (0). Other granules are not supported.
+    dfsc = 0x04u;
+    return false;
+  }
+  if (((tcr >> 30) & 3u) != 0 && upper) {
+    dfsc = 0x04u;
+    return false;
+  }
+  uint64_t ttbr = upper ? s.ttbr1_el1 : s.ttbr0_el1;
+  uint64_t table = ttbr & 0x0000FFFFFFFFF000ULL;
+  unsigned start_level = 0;
+  if (sz > 16) {
+    unsigned extra = (sz - 17u) / 9u + 1u;
+    start_level = extra > 3u ? 3u : extra;
+  }
+  for (unsigned level = start_level; level <= 3; ++level) {
+    unsigned shift = 12u + 9u * (3u - level);
+    uint64_t idx = (va >> shift) & 0x1FFULL;
+    uint64_t desc_pa = table + idx * 8ULL;
+    uint64_t desc = 0;
+    if (!pa_read(s, desc_pa, 8, desc)) {
+      dfsc = 0x04u | level;
+      return false;
+    }
+    if ((desc & 1ULL) == 0) {
+      dfsc = 0x04u | level;
+      return false;
+    }
+    bool is_table = (level < 3) && ((desc & 3ULL) == 3ULL);
+    if (is_table) {
+      table = desc & 0x0000FFFFFFFFF000ULL;
+      continue;
+    }
+    bool is_block = (level >= 1 && level < 3) && ((desc & 3ULL) == 1ULL);
+    bool is_page = (level == 3) && ((desc & 3ULL) == 3ULL);
+    if (!is_block && !is_page) {
+      dfsc = 0x04u | level;
+      return false;
+    }
+    bool af = ((desc >> 10) & 1u) != 0;
+    bool ap1 = ((desc >> 6) & 1u) != 0; // EL0 access
+    bool ap2 = ((desc >> 7) & 1u) != 0; // read-only
+    bool uxn = ((desc >> 54) & 1u) != 0;
+    bool pxn = ((desc >> 53) & 1u) != 0;
+    bool dbm = ((desc >> 51) & 1u) != 0;
+    if (!af) {
+      if ((s.sctlr_el1 >> 21) & 1ULL) { // HA: hardware access flag update
+        pa_write(s, desc_pa, 8, desc | (1ULL << 10));
+      } else {
+        dfsc = 0x08u | level;
+        return false;
+      }
+    }
+    if (fetch) {
+      if (s.el == 0) {
+        if (uxn || !ap1) { dfsc = 0x0Cu | level; return false; }
+      } else {
+        if (pxn) { dfsc = 0x0Cu | level; return false; }
+      }
+      if (((s.sctlr_el1 >> 19) & 1ULL) && !ap2) { // WXN
+        dfsc = 0x0Cu | level;
+        return false;
+      }
+    } else {
+      if (s.el == 0) {
+        if (!ap1) { dfsc = 0x0Cu | level; return false; }
+        if (write && ap2) { dfsc = 0x0Cu | level; return false; }
+      } else if (write && ap2) {
+        if (dbm && ((s.sctlr_el1 >> 21) & 1ULL)) {
+          pa_write(s, desc_pa, 8, desc & ~(1ULL << 7));
+        } else {
+          dfsc = 0x0Cu | level;
+          return false;
+        }
+      }
+    }
+    uint64_t block_mask = ~((1ULL << shift) - 1ULL) & 0x0000FFFFFFFFFFFFULL;
+    pa = (desc & block_mask) | (va & ((1ULL << shift) - 1ULL));
+    return true;
+  }
+  dfsc = 0x04u;
+  return false;
+}
+
+GPUVM_HD bool a64_fetch(A64State& s, uint64_t va, uint32_t& inst) {
+  uint64_t pa = va;
+  if (s.sctlr_el1 & 1ULL) {
+    uint32_t dfsc = 0;
+    if (!a64_translate(s, va, false, true, pa, dfsc)) {
+      uint32_t ec = (s.el == 0) ? 0x20u : 0x21u;
+      uint32_t esr = (ec << 26) | (1u << 25) | (dfsc & 0x3Fu);
+      a64_deliver(s, 0, esr, va, s.pc);
+      return false;
+    }
+  }
+  uint64_t raw = 0;
+  if (!pa_read(s, pa, 4, raw)) {
+    uint32_t ec = (s.el == 0) ? 0x20u : 0x21u;
+    uint32_t esr = (ec << 26) | (1u << 25) | 0x07u;
+    a64_deliver(s, 0, esr, va, s.pc);
+    return false;
+  }
+  inst = (uint32_t)raw;
+  return true;
+}
+
+// ---------- guest memory access (flat user-mode or system-mode via MMU) ----------
+
+GPUVM_HD bool mem_read(A64State& s, uint64_t va, unsigned size, uint64_t& out) {
+  if (s.sys_mode && s.mmio_done && !s.mmio_write && s.mmio_va == va &&
+      s.mmio_size == size) {
+    out = s.mmio_rdata;
+    s.mmio_done = 0;
+    return true;
+  }
+  if (s.sys_mode) {
+    uint64_t pa = va;
+    if (s.sctlr_el1 & 1ULL) {
+      uint32_t dfsc = 0;
+      if (!a64_translate(s, va, false, false, pa, dfsc)) {
+        a64_data_abort(s, va, size, false, dfsc);
+        s.trap = TRAP_EXC_HANDLED;
+        return false;
+      }
+    }
+    if (pa_in_ram(s, pa, size)) return pa_read(s, pa, size, out);
+    s.trap = TRAP_MMIO;
+    s.mmio_va = va;
+    s.mmio_pa = pa;
+    s.mmio_size = size;
+    s.mmio_write = 0;
+    s.mmio_val = 0;
+    s.mmio_done = 0;
+    return false;
+  }
+  return pa_read(s, va, size, out);
+}
+
+GPUVM_HD bool mem_write(A64State& s, uint64_t va, unsigned size, uint64_t v) {
+  if (s.sys_mode && s.mmio_done && s.mmio_write && s.mmio_va == va &&
+      s.mmio_size == size) {
+    s.mmio_done = 0;
+    return true;
+  }
+  if (s.sys_mode) {
+    uint64_t pa = va;
+    if (s.sctlr_el1 & 1ULL) {
+      uint32_t dfsc = 0;
+      if (!a64_translate(s, va, true, false, pa, dfsc)) {
+        a64_data_abort(s, va, size, true, dfsc);
+        s.trap = TRAP_EXC_HANDLED;
+        return false;
+      }
+    }
+    if (pa_in_ram(s, pa, size)) return pa_write(s, pa, size, v);
+    s.trap = TRAP_MMIO;
+    s.mmio_va = va;
+    s.mmio_pa = pa;
+    s.mmio_size = size;
+    s.mmio_write = 1;
+    s.mmio_val = v;
+    s.mmio_done = 0;
+    return false;
+  }
+  return pa_write(s, va, size, v);
 }
 
 // ---------- registers / flags ----------
@@ -290,7 +632,7 @@ GPUVM_HD bool mem_write(A64State& s, uint64_t addr, unsigned size, uint64_t v) {
 GPUVM_HD uint64_t read_gpr(const A64State& s, uint32_t r, bool use_sp, bool is64) {
   uint64_t v;
   if (r == 31) {
-    v = use_sp ? s.sp : 0ULL;
+    v = use_sp ? read_sp(s) : 0ULL;
   } else {
     v = s.x[r];
   }
@@ -300,7 +642,7 @@ GPUVM_HD uint64_t read_gpr(const A64State& s, uint32_t r, bool use_sp, bool is64
 GPUVM_HD void write_gpr(A64State& s, uint32_t r, uint64_t v, bool use_sp, bool is64) {
   if (!is64) v &= 0xFFFFFFFFULL;
   if (r == 31) {
-    if (use_sp) s.sp = v; // WSP writes zero-extend to SP.
+    if (use_sp) write_sp(s, v); // WSP writes zero-extend to SP.
   } else {
     s.x[r] = v;
   }
@@ -434,18 +776,57 @@ GPUVM_HD bool decode_logical_imm(uint32_t N, uint32_t immr, uint32_t imms, bool 
 GPUVM_HD bool a64_step(A64State& s) {
   if (s.trap != TRAP_NONE) return false;
 
-  uint64_t inst64 = 0;
-  if (!mem_read(s, s.pc, 4, inst64)) {
-    s.trap = TRAP_MEMFAULT;
-    s.fault_addr = s.pc;
-    return false;
+  uint32_t inst = 0;
+  if (s.sys_mode) {
+    if (s.irq_line) {
+      s.irq_line = 0;
+      if ((s.daif & 2u) == 0) {
+        a64_deliver(s, 0x80u, 0, 0, s.pc);
+      } else {
+        s.irq_line = 1; // masked; keep pending
+      }
+    }
+    if (!a64_fetch(s, s.pc, inst)) return false; // exception delivered (trap==NONE)
+  } else {
+    uint64_t inst64 = 0;
+    if (!mem_read(s, s.pc, 4, inst64)) {
+      s.trap = TRAP_MEMFAULT;
+      s.fault_addr = s.pc;
+      return false;
+    }
+    inst = (uint32_t)inst64;
   }
-  uint32_t inst = (uint32_t)inst64;
   uint64_t cur_pc = s.pc;
+  s.insn_pc = cur_pc;
   s.pc = cur_pc + 4;
 
-#define GV_UNDEF() do { s.pc = cur_pc; s.trap = TRAP_UNDEFINED; s.trap_imm = inst; return false; } while (0)
-#define GV_FAULT(addr) do { s.pc = cur_pc; s.trap = TRAP_MEMFAULT; s.fault_addr = (addr); return false; } while (0)
+#define GV_UNDEF() do {                                                                   \
+    if (s.sys_mode) {                                                                     \
+      s.undef_pc = cur_pc;                                                                \
+      s.undef_inst = inst;                                                                \
+      s.undef_count++;                                                                    \
+      a64_deliver(s, 0, (1u << 25), 0, cur_pc);                                           \
+      return true;                                                                        \
+    }                                                                                     \
+    s.pc = cur_pc;                                                                        \
+    s.trap = TRAP_UNDEFINED;                                                              \
+    s.trap_imm = inst;                                                                    \
+    return false;                                                                         \
+  } while (0)
+#define GV_FAULT(addr) do {                                                               \
+    if (s.trap == TRAP_EXC_HANDLED) {                                                     \
+      s.trap = TRAP_NONE;                                                                 \
+      return false;                                                                       \
+    }                                                                                     \
+    if (s.trap == TRAP_MMIO) {                                                            \
+      s.pc = cur_pc;                                                                      \
+      return false;                                                                       \
+    }                                                                                     \
+    s.pc = cur_pc;                                                                        \
+    s.trap = TRAP_MEMFAULT;                                                               \
+    s.fault_addr = (addr);                                                                \
+    return false;                                                                         \
+  } while (0)
 
   // Unconditional branch / BL: bits 30-26 = 00101.
   if ((inst & 0x7C000000u) == 0x14000000u) {
@@ -498,20 +879,68 @@ GPUVM_HD bool a64_step(A64State& s) {
     return true;
   }
 
-  // SVC / BRK / HLT.
-  if ((inst & 0xFFE0001Fu) == 0xD4000001u) {
+  // ERET.
+  if (inst == 0xD69F03E0u) {
+    if (!s.sys_mode || s.el == 0) GV_UNDEF();
+    uint32_t spsr = (uint32_t)(s.spsr_el1 & 0xFFFFFFFFULL);
+    uint32_t m = spsr & 0xFu;
+    if (m != 0u && m != 4u && m != 5u) GV_UNDEF();
+    s.nzcv = (spsr >> 28) & 0xFu;
+    s.daif = (spsr >> 6) & 0xFu;
+    if (m == 0u) {
+      s.el = 0;
+      s.sp_sel = 0;
+    } else {
+      s.el = 1;
+      s.sp_sel = (m == 5u) ? 1u : 0u;
+    }
+    s.pc = s.elr_el1;
+    return true;
+  }
+
+  // SVC / BRK / HLT / HVC / SMC.
+  if ((inst & 0xFFE0001Fu) == 0xD4000001u) { // SVC
+    if (s.sys_mode) {
+      if (s.el == 1) {
+        // SVC from EL1 is undefined without EL2.
+        s.undef_pc = cur_pc;
+        s.undef_inst = inst;
+        s.undef_count++;
+        a64_deliver(s, 0, (1u << 25), 0, cur_pc + 4);
+        return true;
+      }
+      uint32_t imm = (inst >> 5) & 0xFFFFu;
+      uint32_t esr = (0x15u << 26) | (1u << 25) | imm;
+      a64_deliver(s, 0, esr, 0, cur_pc + 4);
+      return true;
+    }
     s.pc = cur_pc;
     s.trap = TRAP_SVC;
     s.trap_imm = (inst >> 5) & 0xFFFFu;
     return false;
   }
-  if ((inst & 0xFFE0001Fu) == 0xD4200000u) {
+  if ((inst & 0xFFE0001Fu) == 0xD4000002u ||
+      (inst & 0xFFE0001Fu) == 0xD4000003u) { // HVC / SMC (PSCI conduit)
+    if (!s.sys_mode) GV_UNDEF();
+    s.pc = cur_pc;
+    s.trap = ((inst & 0xFFE0001Fu) == 0xD4000002u) ? TRAP_HVC : TRAP_SMC;
+    s.trap_imm = (inst >> 5) & 0xFFFFu;
+    return false;
+  }
+  if ((inst & 0xFFE0001Fu) == 0xD4200000u) { // BRK
+    if (s.sys_mode) {
+      uint32_t imm = (inst >> 5) & 0xFFFFu;
+      uint32_t esr = (0x3Cu << 26) | (1u << 25) | imm;
+      a64_deliver(s, 0, esr, 0, cur_pc);
+      return true;
+    }
     s.pc = cur_pc;
     s.trap = TRAP_BRK;
     s.trap_imm = (inst >> 5) & 0xFFFFu;
     return false;
   }
-  if ((inst & 0xFFE0001Fu) == 0xD4400000u) {
+  if ((inst & 0xFFE0001Fu) == 0xD4400000u) { // HLT (semihosting)
+    if (s.sys_mode) GV_UNDEF();
     s.pc = cur_pc;
     s.trap = TRAP_HLT;
     s.trap_imm = (inst >> 5) & 0xFFFFu;
@@ -524,9 +953,37 @@ GPUVM_HD bool a64_step(A64State& s) {
     return true;
   }
 
-  // Hints (NOP/YIELD/WFE/WFI/SEV) and barriers (DMB/DSB/ISB): no-ops for now.
+  // MSR immediate (PSTATE): DAIFSet, DAIFClr, SPSel.
+  if ((inst & 0xFFFFF0FFu) == 0xD50340DFu) { // DAIFSet
+    s.daif |= (uint32_t)((inst >> 8) & 0xFu);
+    return true;
+  }
+  if ((inst & 0xFFFFF0FFu) == 0xD50340FFu) { // DAIFClr
+    s.daif &= ~((uint32_t)((inst >> 8) & 0xFu));
+    return true;
+  }
+  if ((inst & 0xFFFFFEFFu) == 0xD50040BFu) { // SPSel
+    if (!s.sys_mode) return true;
+    s.sp_sel = (uint32_t)((inst >> 8) & 1u);
+    return true;
+  }
+
+  // WFI / WFE trap to the host so it can inject timer/device interrupts.
+  if (s.sys_mode && (inst == 0xD503207Fu || inst == 0xD503205Fu)) {
+    s.pc = cur_pc;
+    s.trap = TRAP_WFI;
+    return false;
+  }
+
+  // Hints (NOP/YIELD/WFE/WFI/SEV) and barriers (DMB/DSB/ISB): no-ops.
   if ((inst & 0xFFFFF01Fu) == 0xD503201Fu) return true;
   if ((inst & 0xFFFFF000u) == 0xD5033000u) return true;
+
+  // SYS (cache/TLB maintenance): no-ops because the emulator has no caches/TLB.
+  if ((inst & 0xFFF80000u) == 0xD5080000u) {
+    if (s.sys_mode) return true;
+    GV_UNDEF();
+  }
 
   // Load/store exclusive and load-acquire/store-release (single register).
   if (((inst >> 24) & 0x3Fu) == 0x08u) {
@@ -1551,20 +2008,213 @@ GPUVM_HD bool a64_step(A64State& s) {
       else s.fpsr = (uint32_t)read_gpr(s, rt, false, false);
       return true;
     }
+    // EL1/EL0 exception and MMU registers.
+    if (op0 == 3 && op1 == 0 && crn == 4 && crm == 1 && op2 == 0) { // SP_EL0
+      if (L) write_gpr(s, rt, s.sp_el0, false, true);
+      else s.sp_el0 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 4 && crn == 4 && crm == 1 && op2 == 0) { // SP_EL1
+      if (L) write_gpr(s, rt, s.sp_el1, false, true);
+      else s.sp_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 4 && crm == 0 && op2 == 0) { // SPSR_EL1
+      if (L) write_gpr(s, rt, s.spsr_el1, false, true);
+      else s.spsr_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 4 && crm == 0 && op2 == 1) { // ELR_EL1
+      if (L) write_gpr(s, rt, s.elr_el1, false, true);
+      else s.elr_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 4 && crm == 2 && op2 == 2) { // CurrentEL
+      if (!L) GV_UNDEF();
+      write_gpr(s, rt, (uint64_t)(s.el << 2), false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 4 && crm == 2 && op2 == 1) { // DAIF
+      if (L) write_gpr(s, rt, (uint64_t)(s.daif & 0xFu) << 6, false, true);
+      else s.daif = (uint32_t)((read_gpr(s, rt, false, true) >> 6) & 0xFu);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 5 && crm == 2 && op2 == 0) { // ESR_EL1
+      if (L) write_gpr(s, rt, s.esr_el1, false, true);
+      else s.esr_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 6 && crm == 0 && op2 == 0) { // FAR_EL1
+      if (L) write_gpr(s, rt, s.far_el1, false, true);
+      else s.far_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 7 && crm == 4 && op2 == 0) { // PAR_EL1
+      if (L) write_gpr(s, rt, s.par_el1, false, true);
+      else s.par_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 10 && crm == 2 && op2 == 0) { // MAIR_EL1
+      if (L) write_gpr(s, rt, s.mair_el1, false, true);
+      else s.mair_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 12 && crm == 0 && op2 == 0) { // VBAR_EL1
+      if (L) write_gpr(s, rt, s.vbar_el1, false, true);
+      else s.vbar_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 1 && crm == 0 && op2 == 0) { // SCTLR_EL1
+      if (L) write_gpr(s, rt, s.sctlr_el1, false, true);
+      else s.sctlr_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 1 && crm == 0 && op2 == 2) { // CPACR_EL1
+      if (L) write_gpr(s, rt, s.cpacr_el1, false, true);
+      else s.cpacr_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 2 && crm == 0 && op2 == 0) { // TTBR0_EL1
+      if (L) write_gpr(s, rt, s.ttbr0_el1, false, true);
+      else s.ttbr0_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 2 && crm == 0 && op2 == 1) { // TTBR1_EL1
+      if (L) write_gpr(s, rt, s.ttbr1_el1, false, true);
+      else s.ttbr1_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 2 && crm == 0 && op2 == 2) { // TCR_EL1
+      if (L) write_gpr(s, rt, s.tcr_el1, false, true);
+      else s.tcr_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 13 && crm == 0 && op2 == 4) { // TPIDR_EL1
+      if (L) write_gpr(s, rt, s.tpidr_el1, false, true);
+      else s.tpidr_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 14 && crm == 1 && op2 == 0) { // CNTKCTL_EL1
+      if (L) write_gpr(s, rt, s.cntkctl_el1, false, true);
+      else s.cntkctl_el1 = read_gpr(s, rt, false, true);
+      return true;
+    }
+
+    // Architected timer.
     if (op0 == 3 && op1 == 3 && crn == 14 && crm == 0 && op2 == 0) { // CNTFRQ_EL0
-      if (L) write_gpr(s, rt, 62500000ULL, false, true);
+      if (L) write_gpr(s, rt, s.cntfrq_el0, false, true);
       return true;
     }
-    if (op0 == 3 && op1 == 3 && crn == 14 && crm == 0 && op2 == 2) { // CNTVCT_EL0 (placeholder)
-      if (L) write_gpr(s, rt, 0ULL, false, true);
+    if (op0 == 3 && op1 == 3 && crn == 14 && crm == 0 && op2 == 1) { // CNTPCT_EL0
+      if (L) write_gpr(s, rt, s.cntpct, false, true);
       return true;
     }
+    if (op0 == 3 && op1 == 3 && crn == 14 && crm == 0 && op2 == 2) { // CNTVCT_EL0
+      if (L) write_gpr(s, rt, s.cntpct, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 14 && crm == 2 && op2 == 0) { // CNTP_TVAL_EL0
+      if (L) {
+        int64_t diff = (int64_t)(s.cntp_cval_el0 - s.cntpct);
+        write_gpr(s, rt, (uint64_t)(uint32_t)(int32_t)diff, false, false);
+      } else {
+        int32_t tv = (int32_t)(uint32_t)read_gpr(s, rt, false, false);
+        s.cntp_cval_el0 = s.cntpct + (uint64_t)(int64_t)tv;
+      }
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 14 && crm == 2 && op2 == 1) { // CNTP_CTL_EL0
+      if (L) {
+        uint32_t ctl = s.cntp_ctl_el0 & 3u;
+        if ((ctl & 1u) && s.cntp_cval_el0 <= s.cntpct) ctl |= 4u;
+        write_gpr(s, rt, (uint64_t)ctl, false, false);
+      } else {
+        s.cntp_ctl_el0 = (uint32_t)read_gpr(s, rt, false, false) & 3u;
+      }
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 14 && crm == 2 && op2 == 2) { // CNTP_CVAL_EL0
+      if (L) write_gpr(s, rt, s.cntp_cval_el0, false, true);
+      else s.cntp_cval_el0 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 14 && crm == 3 && op2 == 0) { // CNTV_TVAL_EL0
+      if (L) {
+        int64_t diff = (int64_t)(s.cntv_cval_el0 - s.cntpct);
+        write_gpr(s, rt, (uint64_t)(uint32_t)(int32_t)diff, false, false);
+      } else {
+        int32_t tv = (int32_t)(uint32_t)read_gpr(s, rt, false, false);
+        s.cntv_cval_el0 = s.cntpct + (uint64_t)(int64_t)tv;
+      }
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 14 && crm == 3 && op2 == 1) { // CNTV_CTL_EL0
+      if (L) {
+        uint32_t ctl = s.cntv_ctl_el0 & 3u;
+        if ((ctl & 1u) && s.cntv_cval_el0 <= s.cntpct) ctl |= 4u;
+        write_gpr(s, rt, (uint64_t)ctl, false, false);
+      } else {
+        s.cntv_ctl_el0 = (uint32_t)read_gpr(s, rt, false, false) & 3u;
+      }
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 14 && crm == 3 && op2 == 2) { // CNTV_CVAL_EL0
+      if (L) write_gpr(s, rt, s.cntv_cval_el0, false, true);
+      else s.cntv_cval_el0 = read_gpr(s, rt, false, true);
+      return true;
+    }
+
+    // Identification / cache feature registers.
     if (op0 == 3 && op1 == 0 && crn == 0 && crm == 0 && op2 == 0) { // MIDR_EL1 (Cortex-A72 profile)
       if (L) write_gpr(s, rt, 0x410FD083ULL, false, true);
       return true;
     }
     if (op0 == 3 && op1 == 0 && crn == 0 && crm == 0 && op2 == 5) { // MPIDR_EL1
       if (L) write_gpr(s, rt, 0x80000000ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 0 && crm == 0 && op2 == 1) { // CTR_EL0
+      if (L) write_gpr(s, rt, 0x84448004ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 0 && crm == 0 && op2 == 7) { // DCZID_EL0
+      if (L) write_gpr(s, rt, 0x10ULL, false, true); // DZP=1: no DC ZVA
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 0 && crm == 4 && op2 == 0) { // ID_AA64PFR0_EL1
+      if (L) write_gpr(s, rt, 0x0000000000110011ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 0 && crm == 4 && op2 == 1) { // ID_AA64PFR1_EL1
+      if (L) write_gpr(s, rt, 0ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 0 && crm == 5 && op2 == 0) { // ID_AA64DFR0_EL1
+      if (L) write_gpr(s, rt, 0x0000000000000006ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 0 && crm == 5 && op2 == 1) { // ID_AA64DFR1_EL1
+      if (L) write_gpr(s, rt, 0ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 0 && crm == 6 && op2 == 0) { // ID_AA64ISAR0_EL1
+      if (L) write_gpr(s, rt, 0ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 0 && crm == 6 && op2 == 1) { // ID_AA64ISAR1_EL1
+      if (L) write_gpr(s, rt, 0ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 0 && crm == 7 && op2 == 0) { // ID_AA64MMFR0_EL1
+      if (L) write_gpr(s, rt, 0x0000000001100025ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 0 && crm == 7 && op2 == 1) { // ID_AA64MMFR1_EL1
+      if (L) write_gpr(s, rt, 0ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 0 && crm == 7 && op2 == 2) { // ID_AA64MMFR2_EL1
+      if (L) write_gpr(s, rt, 0ULL, false, true);
       return true;
     }
     GV_UNDEF();
