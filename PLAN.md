@@ -603,5 +603,14 @@ fällen wir nach Phase 1/2 anhand der gemessenen Zahlen, nicht aus dem Bauch.
 Phase P ist als MVP umgesetzt: Goravel-Control-Plane, Dark-Mode-Panel, Cluster-API, Scheduler-Invarianten,
 Node-Agent (`nvidia-smi`-Detektion + Heartbeat), Persistenz, Auth, Tests und API-Smoke-Test.
 Demo-/Sim-Daten sind strikt opt-in (`PANEL_DEMO_MODE`, Default aus); Echtbetrieb zeigt nur echte
-Agent-/Hypervisor-Daten. Als Nächstes: Phase 0 (CPU-Referenz-Interpreter + QEMU-Differential-Harness)
-und Phase 1 (GPU-Basis-Interpreter + Performance-Messung), danach Andocken der Runtime an die Control Plane.*
+Agent-/Hypervisor-Daten.
+
+Phase 0 (Subset) und Phase 1 (MVP) sind umgesetzt: gemeinsamer AArch64-Kern (`shared/a64_isa.hpp`)
+für CPU-Referenz (`ref/cpu_main.cpp`) und CUDA-Kernel (`gpu/vcpu_runner.cu`), QEMU-Differential-Tests
+(`tests/isa/*.S`, 5 Suites inkl. Benchmark) und Messung — Details in `docs/findings.md`.
+Gemessen: CPU-Ref ~30–33 MIPS, GPU-Interpreter ~2.0 MIPS (1 Thread = 1 vCPU, RTX 2060),
+QEMU TCG ~627 MIPS; alle Tests matchen QEMU byte-genau (CPU + GPU, VRAM- und Zero-Copy-Modus).
+
+Noch offen: Phase 2 (volles A64 inkl. FP/NEON/Exclusives, Decoded-Block-Cache, Page-Cache/RISU-Fuzz),
+Phase 3 (Guest-Exceptions, MMU/TLB, GIC/Timer, PL011, PSCI), Phase 4/5 (virtio, DTB, Linux/Ubuntu-Boot,
+Netzwerk, Härtung), persistenter Kernel + Control-Block sowie Andocken der Runtime an die Control Plane.*

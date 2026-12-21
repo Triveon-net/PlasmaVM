@@ -18,6 +18,9 @@ panel/vendor/
 # Node
 node_modules/
 
-# Host/GPU build artifacts (later phases)
+# Host/GPU build artifacts
 host/build/
 gpu/build/
+.tools/
+ref/a64ref
+gpu/gpuvm-gpu

@@ -5,10 +5,13 @@ als CUDA-Thread auf der GPU läuft, der Guest-RAM aber normaler Host-RAM bleibt.
 clusterfähige Control Plane mit Dark-Mode-Webpanel (Go/Goravel + Vanilla HTML/CSS/JS), die
 Nodes, mehrere GPUs pro Host und VMs überwacht und steuert.
 
-> Status: Der Hypervisor-Kernel selbst ist noch nicht implementiert (Phasen 0–5 in
-> [`PLAN.md`](PLAN.md)). Das Webpanel, die Cluster-API, der Scheduler mit den harten
-> Single-GPU-Regeln, der Simulator und ein echter Node-Agent (GPU-Erkennung via `nvidia-smi`)
-> sind bereits lauffähig — mit simulierten VM-/GPU-Metriken, bis der Hypervisor andockt.
+> Status: Phase 0/1 des Hypervisor-Kerns sind als Prototyp lauffähig: ein gemeinsamer
+> AArch64-Interpreter läuft als CPU-Referenz und als CUDA-Kernel auf der GPU, mit
+> differential-getesteten Testprogrammen gegen QEMU (ALU, Memory, Branches, Benchmark) —
+> siehe [`docs/findings.md`](docs/findings.md). Der volle Ubuntu-Boot (Phasen 2–5: komplettes
+> A64 inkl. FP/NEON, Exceptions/MMU/GIC/Timer, virtio, Linux/Ubuntu, Netzwerk) steht noch aus.
+> Das Webpanel, die Cluster-API, der Scheduler mit den harten Single-GPU-Regeln und der echte
+> Node-Agent (`nvidia-smi`) sind bereits lauffähig; Demo-Daten sind strikt opt-in.
 
 ## Harte Regeln
 
@@ -52,6 +55,30 @@ Endpunkte liefern `501 runtime_not_connected`, `/api/nodes/simulate` liefert `40
 Seeds, Jitter-Metriken, Fake-Konsolen und simulierte Nodes existieren **nur** bei explizitem
 `PANEL_DEMO_MODE=true` (eigenes State-File, klar als „Demo-Daten“ gebrandet; Test
 `TestRealModeHasNoFakeData` erzwingt die Trennung).
+
+## Hypervisor-Kern (Phase 0/1)
+
+Der gemeinsame AArch64-Kern liegt in `shared/a64_isa.hpp` (host + device).
+
+```bash
+# CPU-Referenz + GPU-Runner bauen
+make all
+
+# Cross-Tools (aarch64 binutils + qemu-aarch64-static) ohne Root nach .tools/root holen
+./scripts/fetch_tools.sh
+
+# Differential-Tests: jedes tests/isa/*.S gegen QEMU-Oracle, CPU-Ref und GPU (VRAM + zero-copy)
+./scripts/run_isa_tests.sh
+
+# Einzelnes Programm direkt auf der GPU ausführen (Raw-Image, geladen bei 0x400000)
+./gpu/gpuvm-gpu --raw /tmp/alu.bin --base 0x400000 --cache vram
+./gpu/gpuvm-gpu --raw /tmp/alu.bin --base 0x400000 --cache zero-copy
+```
+
+Gemessen auf der RTX 2060 (Details in [`docs/findings.md`](docs/findings.md)):
+CPU-Referenz ~30–33 MIPS, GPU-Interpreter ~2.0 MIPS bei 1 CUDA-Thread = 1 vCPU,
+QEMU TCG ~627 MIPS im selben Benchmark. Alle ISA-Tests (ALU, Memory, Branches,
+Benchmark) stimmen byte-genau mit QEMU überein — auf CPU und GPU in beiden Cache-Modi.
 
 ## Node-Agent (Cluster)
 
@@ -128,6 +155,14 @@ keine synthetischen Metriken, Demo-State wird nie geladen).
 
 ```
 PLAN.md                  # vollständiger Hypervisor-/Panel-/Cluster-Plan
+Makefile                 # CPU-Ref + GPU-Runner bauen, Tests
+shared/a64_isa.hpp       # gemeinsamer AArch64-Kern (Host + CUDA Device)
+ref/cpu_main.cpp         # CPU-Referenz-Interpreter + Syscall-Emulation
+ref/                     # baut ref/a64ref
+gpu/vcpu_runner.cu       # CUDA-Kernel + Runner (VRAM-Mirror / Zero-Copy)
+tests/isa/               # *.S Differential-Tests (ALU, Memory, Branch, Bench)
+scripts/                 # fetch_tools.sh, run_isa_tests.sh
+docs/findings.md         # Messergebnisse Phase 0/1
 panel/                   # Go + Goravel Control Plane & Webpanel
   app/http/              # Controller, Auth-Middleware
   app/services/          # Store, Simulator, Auth, Persistenz
