@@ -1,0 +1,892 @@
+// GPUVM virtual platform: GICv2, arch timer plumbing, PL011 UART, PSCI,
+// virtio-mmio (blk/rng/net) and the host-side trap helpers. Runs on the host
+// CPU and is shared with the GPU system runner (devices stay on the host; the
+// GPU vCPU traps out for MMIO/WFI/PSCI/timer).
+#pragma once
+
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <sys/random.h>
+#include <unistd.h>
+#include <vector>
+
+#include "../shared/a64_isa.hpp"
+
+namespace gpuvm {
+
+constexpr uint64_t GPUVM_RAM_BASE = 0x40000000ULL;
+constexpr uint64_t GPUVM_GICD_BASE = 0x08000000ULL;
+constexpr uint64_t GPUVM_GICC_BASE = 0x08010000ULL;
+constexpr uint64_t GPUVM_GICH_BASE = 0x08020000ULL;
+constexpr uint64_t GPUVM_GICV_BASE = 0x08040000ULL;
+constexpr uint64_t GPUVM_UART_BASE = 0x09000000ULL;
+constexpr uint64_t GPUVM_VIRTIO_BASE = 0x0a000000ULL;
+constexpr uint64_t GPUVM_VIRTIO_STRIDE = 0x200ULL;
+constexpr uint32_t GPUVM_VIRTIO_SLOTS = 4;
+constexpr uint32_t GPUVM_VIRTIO_IRQ_BASE = 48;
+constexpr uint32_t GPUVM_UART_IRQ = 33;
+constexpr uint32_t GPUVM_TIMER_NS_PPI = 14;   // IRQ 30
+constexpr uint32_t GPUVM_TIMER_VIRT_PPI = 11; // IRQ 27
+constexpr uint64_t GPUVM_CNTFRQ = 62500000ULL; // 16 ns per tick
+
+inline uint64_t gpuvm_rd64(const uint8_t* p) {
+  uint64_t v;
+  memcpy(&v, p, 8);
+  return v;
+}
+inline uint32_t gpuvm_rd32(const uint8_t* p) {
+  uint32_t v;
+  memcpy(&v, p, 4);
+  return v;
+}
+inline uint16_t gpuvm_rd16(const uint8_t* p) {
+  uint16_t v;
+  memcpy(&v, p, 2);
+  return v;
+}
+inline void gpuvm_wr64(uint8_t* p, uint64_t v) { memcpy(p, &v, 8); }
+inline void gpuvm_wr32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
+inline void gpuvm_wr16(uint8_t* p, uint16_t v) { memcpy(p, &v, 2); }
+
+// ---------------- GICv2 (distributor + CPU interface, uniprocessor) ----------------
+
+struct Gic {
+  static constexpr unsigned MAX_IRQ = 128;
+  static constexpr unsigned NWORDS = MAX_IRQ / 32;
+
+  uint32_t ctl = 0;
+  uint32_t gicc_ctl = 0;
+  uint32_t pmr = 0;
+  uint32_t bpr = 0;
+  uint32_t abpr = 0;
+  uint32_t enabled[NWORDS] = {};
+  uint32_t pending[NWORDS] = {};
+  uint32_t active[NWORDS] = {};
+  uint32_t group[NWORDS] = {};
+  uint32_t level[NWORDS] = {};
+  uint8_t priority[MAX_IRQ] = {};
+  uint8_t target[MAX_IRQ] = {};
+  uint32_t config[NWORDS / 4] = {}; // 2 bits per IRQ, 16 IRQs per word
+
+  static uint32_t bit_of(unsigned irq) { return 1u << (irq & 31u); }
+  bool enabled_bit(unsigned irq) const { return (enabled[irq >> 5] & bit_of(irq)) != 0; }
+  bool pending_bit(unsigned irq) const { return (pending[irq >> 5] & bit_of(irq)) != 0; }
+  bool active_bit(unsigned irq) const { return (active[irq >> 5] & bit_of(irq)) != 0; }
+  bool group_is1(unsigned irq) const { return (group[irq >> 5] & bit_of(irq)) != 0; }
+
+  void set_level(unsigned irq, bool high) {
+    if (irq >= MAX_IRQ) return;
+    uint32_t b = bit_of(irq);
+    if (high) {
+      level[irq >> 5] |= b;
+      if (!active_bit(irq)) pending[irq >> 5] |= b;
+    } else {
+      level[irq >> 5] &= ~b;
+      if (!active_bit(irq)) pending[irq >> 5] &= ~b;
+    }
+  }
+
+  int highest_pending() const {
+    if ((ctl & 1u) == 0) return 1023;
+    if ((gicc_ctl & 1u) == 0 && (gicc_ctl & 2u) == 0) return 1023;
+    int best = -1;
+    uint32_t best_prio = 0xFFFFFFFFu;
+    for (unsigned i = 0; i < MAX_IRQ; ++i) {
+      if (!pending_bit(i) || !enabled_bit(i) || active_bit(i)) continue;
+      bool grp = group_is1(i);
+      if (grp && (gicc_ctl & 2u) == 0) continue;
+      if (!grp && (gicc_ctl & 1u) == 0) continue;
+      uint32_t p = priority[i];
+      if (p >= pmr) continue;
+      if (p < best_prio) {
+        best_prio = p;
+        best = (int)i;
+      }
+    }
+    return best < 0 ? 1023 : best;
+  }
+
+  bool has_pending() const { return highest_pending() != 1023; }
+
+  uint32_t ack() {
+    int irq = highest_pending();
+    if (irq == 1023) return 1023u;
+    unsigned u = (unsigned)irq;
+    pending[u >> 5] &= ~bit_of(u);
+    active[u >> 5] |= bit_of(u);
+    return (uint32_t)u;
+  }
+
+  void eoi(unsigned irq) {
+    if (irq >= MAX_IRQ) return;
+    active[irq >> 5] &= ~bit_of(irq);
+    if (level[irq >> 5] & bit_of(irq)) pending[irq >> 5] |= bit_of(irq);
+  }
+
+  void deactivate(unsigned irq) {
+    if (irq >= MAX_IRQ) return;
+    active[irq >> 5] &= ~bit_of(irq);
+  }
+
+  uint32_t read_dist(uint64_t off, unsigned size) {
+    if (off < 0x1000) {
+      if (off == 0x000) return ctl;
+      if (off == 0x004) return (uint32_t)((MAX_IRQ / 32 - 1) | (0u << 5)); // 1 CPU
+      if (off == 0x008) return 0x0102043B;
+      if (off >= 0x080 && off < 0x080 + NWORDS * 4) return group[(off - 0x080) / 4];
+      if (off >= 0x100 && off < 0x100 + NWORDS * 4) return enabled[(off - 0x100) / 4];
+      if (off >= 0x180 && off < 0x180 + NWORDS * 4) return enabled[(off - 0x180) / 4];
+      if (off >= 0x200 && off < 0x200 + NWORDS * 4) return pending[(off - 0x200) / 4];
+      if (off >= 0x280 && off < 0x280 + NWORDS * 4) return pending[(off - 0x280) / 4];
+      if (off >= 0x300 && off < 0x300 + NWORDS * 4) return active[(off - 0x300) / 4];
+      if (off >= 0x380 && off < 0x380 + NWORDS * 4) return active[(off - 0x380) / 4];
+      if (off >= 0x400 && off < 0x400 + MAX_IRQ) {
+        uint64_t idx = off - 0x400;
+        uint32_t v = 0;
+        for (unsigned i = 0; i < size && idx + i < MAX_IRQ; ++i)
+          v |= (uint32_t)priority[idx + i] << (8 * i);
+        return v;
+      }
+      if (off >= 0x800 && off < 0x800 + MAX_IRQ) {
+        uint64_t idx = off - 0x800;
+        if (idx < 32) return 0x01010101u;
+        uint32_t v = 0;
+        for (unsigned i = 0; i < size && idx + i < MAX_IRQ; ++i) {
+          uint32_t t = target[idx + i] ? target[idx + i] : 1u;
+          v |= t << (8 * i);
+        }
+        return v;
+      }
+      if (off >= 0xc00 && off < 0xc00 + (MAX_IRQ / 16) * 4)
+        return config[(off - 0xc00) / 4];
+      return 0;
+    }
+    return 0;
+  }
+
+  void write_dist(uint64_t off, unsigned size, uint32_t val) {
+    (void)size;
+    if (off >= 0x1000) return;
+    if (off == 0x000) {
+      ctl = val & 3u;
+      return;
+    }
+    if (off >= 0x080 && off < 0x080 + NWORDS * 4) {
+      group[(off - 0x080) / 4] = val;
+      return;
+    }
+    if (off >= 0x100 && off < 0x100 + NWORDS * 4) {
+      enabled[(off - 0x100) / 4] |= val;
+      return;
+    }
+    if (off >= 0x180 && off < 0x180 + NWORDS * 4) {
+      enabled[(off - 0x180) / 4] &= ~val;
+      return;
+    }
+    if (off >= 0x200 && off < 0x200 + NWORDS * 4) {
+      pending[(off - 0x200) / 4] |= val;
+      return;
+    }
+    if (off >= 0x280 && off < 0x280 + NWORDS * 4) {
+      pending[(off - 0x280) / 4] &= ~val;
+      return;
+    }
+    if (off >= 0x300 && off < 0x300 + NWORDS * 4) {
+      active[(off - 0x300) / 4] |= val;
+      return;
+    }
+    if (off >= 0x380 && off < 0x380 + NWORDS * 4) {
+      active[(off - 0x380) / 4] &= ~val;
+      return;
+    }
+    if (off >= 0x400 && off < 0x400 + MAX_IRQ) {
+      uint64_t idx = off - 0x400;
+      for (unsigned i = 0; i < 4 && idx + i < MAX_IRQ; ++i)
+        priority[idx + i] = (uint8_t)((val >> (8 * i)) & 0xFF);
+      return;
+    }
+    if (off >= 0x800 && off < 0x800 + MAX_IRQ) {
+      uint64_t idx = off - 0x800;
+      if (idx < 32) return; // banked per-CPU for SGI/PPI
+      for (unsigned i = 0; i < 4 && idx + i < MAX_IRQ; ++i)
+        target[idx + i] = (uint8_t)((val >> (8 * i)) & 0xFF);
+      return;
+    }
+    if (off >= 0xc00 && off < 0xc00 + (MAX_IRQ / 16) * 4) {
+      config[(off - 0xc00) / 4] = val;
+      return;
+    }
+    if (off == 0xf00) { // GICD_SGIR
+      uint32_t filter = (val >> 24) & 3u;
+      uint32_t list = (val >> 16) & 0xFFu;
+      unsigned sgi = val & 0xFu;
+      if (filter == 0 && list == 0) return;
+      if (filter == 1 || (list & 1u)) {
+        pending[sgi >> 5] |= bit_of(sgi);
+      }
+      return;
+    }
+  }
+
+  uint32_t read_cpu(uint64_t off, unsigned size) {
+    (void)size;
+    switch (off) {
+      case 0x0000: return gicc_ctl;
+      case 0x0004: return pmr;
+      case 0x0008: return bpr;
+      case 0x000c: return ack(); // IAR
+      case 0x0010: return 0;
+      case 0x0014: return 0; // RPR
+      case 0x0018: return (uint32_t)highest_pending();
+      case 0x001c: return abpr;
+      case 0x0020: return ack(); // AIAR
+      case 0x0024: return 0;
+      case 0x0028: return (uint32_t)highest_pending();
+      case 0x00d0: return 0;
+      case 0x00e0: return 0;
+      case 0x00fc: return 0x0201143B;
+      default: return 0;
+    }
+  }
+
+  void write_cpu(uint64_t off, unsigned size, uint32_t val) {
+    (void)size;
+    switch (off) {
+      case 0x0000: gicc_ctl = val & 0x3FFu; return;
+      case 0x0004: pmr = val & 0xFFu; return;
+      case 0x0008: bpr = val & 7u; return;
+      case 0x0010: eoi(val); return; // EOIR
+      case 0x001c: abpr = val & 7u; return;
+      case 0x0024: eoi(val); return; // AEOIR
+      case 0x1000: deactivate(val); return; // DIR
+      default: return;
+    }
+  }
+};
+
+// ---------------- PL011 UART ----------------
+
+struct Pl011 {
+  uint32_t ibrd = 0, fbrd = 0, lcr_h = 0, cr = 0, ifls = 0, imsc = 0;
+  bool output = true;
+  std::string log;
+
+  uint32_t read(uint64_t off, unsigned size) {
+    (void)size;
+    switch (off) {
+      case 0x00: return 0; // DR (no RX bytes)
+      case 0x04: return 0; // RSR/ECR
+      case 0x18: return 0x90; // FR: TXFE | RXFE
+      case 0x24: return ibrd;
+      case 0x28: return fbrd;
+      case 0x2c: return lcr_h;
+      case 0x30: return cr;
+      case 0x34: return ifls;
+      case 0x38: return imsc;
+      case 0x3c: return 0; // RIS
+      case 0x40: return 0; // MIS
+      default: return 0;
+    }
+  }
+
+  void write(uint64_t off, unsigned size, uint32_t val) {
+    (void)size;
+    switch (off) {
+      case 0x00: {
+        char c = (char)(val & 0xFF);
+        if (log.size() < (1u << 20)) log.push_back(c);
+        if (output) {
+          ssize_t wr = ::write(1, &c, 1);
+          (void)wr;
+        }
+        return;
+      }
+      case 0x24: ibrd = val & 0xFFFF; return;
+      case 0x28: fbrd = val & 0x3F; return;
+      case 0x2c: lcr_h = val & 0xFF; return;
+      case 0x30: cr = val & 0xFFFF; return;
+      case 0x34: ifls = val & 0x3F; return;
+      case 0x38: imsc = val & 0x7FF; return;
+      case 0x44: return; // ICR
+      default: return;
+    }
+  }
+};
+
+// ---------------- virtio-mmio ----------------
+
+struct NetBackend {
+  virtual ~NetBackend() {}
+  // Guest -> host frame (without virtio-net header).
+  virtual void send(const uint8_t* pkt, size_t len) = 0;
+};
+
+struct Virtqueue {
+  uint32_t num = 0;
+  bool ready = false;
+  uint64_t desc = 0;
+  uint64_t avail = 0;
+  uint64_t used = 0;
+  uint16_t last_avail = 0;
+  uint16_t used_idx = 0;
+};
+
+struct VirtioMmio {
+  uint32_t device_id = 0; // 1 net, 2 blk, 4 rng
+  uint32_t slot = 0;
+  uint32_t irq = 0;
+  uint32_t status = 0;
+  uint32_t device_features_sel = 0;
+  uint32_t driver_features_sel = 0;
+  uint64_t driver_features = 0;
+  uint32_t queue_sel = 0;
+  uint32_t interrupt_status = 0;
+  uint32_t config_generation = 0;
+  Virtqueue q[2];
+  // block device
+  int disk_fd = -1;
+  uint64_t disk_sectors = 0;
+  bool disk_ro = false;
+  std::string disk_path;
+  // net device
+  uint8_t mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
+  bool link_up = true;
+};
+
+// ---------------- Machine ----------------
+
+struct Machine {
+  uint64_t ram_base = GPUVM_RAM_BASE;
+  uint64_t ram_size = 0;
+  uint8_t* ram = nullptr; // canonical host RAM
+
+  Gic gic;
+  Pl011 uart;
+  VirtioMmio vdev[GPUVM_VIRTIO_SLOTS];
+  uint32_t vdev_count = 0;
+  NetBackend* net = nullptr;
+
+  bool power_off = false;
+  bool reset_requested = false;
+  int exit_code = 0;
+  bool quiet = false;
+
+  // ----- RAM helpers -----
+  uint8_t* ram_at(uint64_t pa, uint64_t len) {
+    if (!ram || pa < ram_base) return nullptr;
+    uint64_t off = pa - ram_base;
+    if (off > ram_size || ram_size - off < len) return nullptr;
+    return ram + off;
+  }
+  const uint8_t* ram_at(uint64_t pa, uint64_t len) const {
+    if (!ram || pa < ram_base) return nullptr;
+    uint64_t off = pa - ram_base;
+    if (off > ram_size || ram_size - off < len) return nullptr;
+    return ram + off;
+  }
+  bool ram_read_bytes(uint64_t pa, void* out, uint64_t len) {
+    const uint8_t* p = ram_at(pa, len);
+    if (!p) return false;
+    memcpy(out, p, (size_t)len);
+    return true;
+  }
+  bool ram_write_bytes(uint64_t pa, const void* in, uint64_t len) {
+    uint8_t* p = ram_at(pa, len);
+    if (!p) return false;
+    memcpy(p, in, (size_t)len);
+    return true;
+  }
+  uint64_t ram_rd64(uint64_t pa) {
+    uint64_t v = 0;
+    ram_read_bytes(pa, &v, 8);
+    return v;
+  }
+  uint32_t ram_rd32(uint64_t pa) {
+    uint32_t v = 0;
+    ram_read_bytes(pa, &v, 4);
+    return v;
+  }
+  uint16_t ram_rd16(uint64_t pa) {
+    uint16_t v = 0;
+    ram_read_bytes(pa, &v, 2);
+    return v;
+  }
+  uint8_t ram_rd8(uint64_t pa) {
+    uint8_t v = 0;
+    ram_read_bytes(pa, &v, 1);
+    return v;
+  }
+  bool ram_wr64(uint64_t pa, uint64_t v) { return ram_write_bytes(pa, &v, 8); }
+  bool ram_wr32(uint64_t pa, uint32_t v) { return ram_write_bytes(pa, &v, 4); }
+  bool ram_wr16(uint64_t pa, uint16_t v) { return ram_write_bytes(pa, &v, 2); }
+
+  // ----- virtio device setup -----
+  VirtioMmio* add_virtio_blk(const std::string& path, bool ro) {
+    if (vdev_count >= GPUVM_VIRTIO_SLOTS) return nullptr;
+    VirtioMmio& v = vdev[vdev_count];
+    v = VirtioMmio();
+    v.device_id = 2;
+    v.slot = vdev_count;
+    v.irq = GPUVM_VIRTIO_IRQ_BASE + v.slot;
+    v.disk_path = path;
+    v.disk_ro = ro;
+    v.disk_fd = ::open(path.c_str(), ro ? O_RDONLY : O_RDWR);
+    if (v.disk_fd < 0) return nullptr;
+    off_t end = ::lseek(v.disk_fd, 0, SEEK_END);
+    v.disk_sectors = end > 0 ? (uint64_t)end / 512 : 0;
+    ++vdev_count;
+    return &vdev[vdev_count - 1];
+  }
+
+  VirtioMmio* add_virtio_rng() {
+    if (vdev_count >= GPUVM_VIRTIO_SLOTS) return nullptr;
+    VirtioMmio& v = vdev[vdev_count];
+    v = VirtioMmio();
+    v.device_id = 4;
+    v.slot = vdev_count;
+    v.irq = GPUVM_VIRTIO_IRQ_BASE + v.slot;
+    ++vdev_count;
+    return &vdev[vdev_count - 1];
+  }
+
+  VirtioMmio* add_virtio_net(const uint8_t mac[6]) {
+    if (vdev_count >= GPUVM_VIRTIO_SLOTS) return nullptr;
+    VirtioMmio& v = vdev[vdev_count];
+    v = VirtioMmio();
+    v.device_id = 1;
+    v.slot = vdev_count;
+    v.irq = GPUVM_VIRTIO_IRQ_BASE + v.slot;
+    if (mac) memcpy(v.mac, mac, 6);
+    ++vdev_count;
+    return &vdev[vdev_count - 1];
+  }
+
+  void close_devices() {
+    for (uint32_t i = 0; i < vdev_count; ++i) {
+      if (vdev[i].disk_fd >= 0) {
+        ::close(vdev[i].disk_fd);
+        vdev[i].disk_fd = -1;
+      }
+    }
+  }
+
+  // ----- GIC helpers -----
+  void raise_irq(uint32_t irq) { gic.set_level(irq, true); }
+  void lower_irq(uint32_t irq) { gic.set_level(irq, false); }
+
+  static uint64_t ticks_from_ns(uint64_t ns) { return ns / 16ULL; }
+
+  void update_timer(A64State& s, uint64_t now_ns) {
+    s.cntpct = ticks_from_ns(now_ns);
+    bool phys = (s.cntp_ctl_el0 & 1u) && ((s.cntp_ctl_el0 & 2u) == 0) &&
+                (s.cntp_cval_el0 <= s.cntpct);
+    bool virt = (s.cntv_ctl_el0 & 1u) && ((s.cntv_ctl_el0 & 2u) == 0) &&
+                (s.cntv_cval_el0 <= s.cntpct);
+    gic.set_level(16 + GPUVM_TIMER_NS_PPI, phys);
+    gic.set_level(16 + GPUVM_TIMER_VIRT_PPI, virt);
+  }
+
+  void sync_irq(A64State& s) { s.irq_line = gic.has_pending() ? 1u : 0u; }
+
+  // ----- MMIO bus -----
+  bool mmio_read(uint64_t pa, unsigned size, uint64_t& val) {
+    val = 0;
+    if (pa >= GPUVM_GICD_BASE && pa < GPUVM_GICD_BASE + 0x10000) {
+      val = gic.read_dist(pa - GPUVM_GICD_BASE, size);
+      return true;
+    }
+    if (pa >= GPUVM_GICC_BASE && pa < GPUVM_GICC_BASE + 0x10000) {
+      val = gic.read_cpu(pa - GPUVM_GICC_BASE, size);
+      return true;
+    }
+    if (pa >= GPUVM_GICH_BASE && pa < GPUVM_GICV_BASE + 0x20000) return true;
+    if (pa >= GPUVM_UART_BASE && pa < GPUVM_UART_BASE + 0x1000) {
+      val = uart.read(pa - GPUVM_UART_BASE, size);
+      return true;
+    }
+    if (pa >= GPUVM_VIRTIO_BASE &&
+        pa < GPUVM_VIRTIO_BASE + GPUVM_VIRTIO_SLOTS * GPUVM_VIRTIO_STRIDE) {
+      uint64_t rel = pa - GPUVM_VIRTIO_BASE;
+      uint32_t slot = (uint32_t)(rel / GPUVM_VIRTIO_STRIDE);
+      uint64_t off = rel % GPUVM_VIRTIO_STRIDE;
+      if (slot < vdev_count) {
+        val = virtio_read(slot, off, size);
+        return true;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  bool mmio_write(uint64_t pa, unsigned size, uint64_t val) {
+    if (pa >= GPUVM_GICD_BASE && pa < GPUVM_GICD_BASE + 0x10000) {
+      gic.write_dist(pa - GPUVM_GICD_BASE, size, (uint32_t)val);
+      return true;
+    }
+    if (pa >= GPUVM_GICC_BASE && pa < GPUVM_GICC_BASE + 0x10000) {
+      gic.write_cpu(pa - GPUVM_GICC_BASE, size, (uint32_t)val);
+      return true;
+    }
+    if (pa >= GPUVM_GICH_BASE && pa < GPUVM_GICV_BASE + 0x20000) return true;
+    if (pa >= GPUVM_UART_BASE && pa < GPUVM_UART_BASE + 0x1000) {
+      uart.write(pa - GPUVM_UART_BASE, size, (uint32_t)val);
+      return true;
+    }
+    if (pa >= GPUVM_VIRTIO_BASE &&
+        pa < GPUVM_VIRTIO_BASE + GPUVM_VIRTIO_SLOTS * GPUVM_VIRTIO_STRIDE) {
+      uint64_t rel = pa - GPUVM_VIRTIO_BASE;
+      uint32_t slot = (uint32_t)(rel / GPUVM_VIRTIO_STRIDE);
+      uint64_t off = rel % GPUVM_VIRTIO_STRIDE;
+      if (slot < vdev_count) virtio_write(slot, off, size, (uint32_t)val);
+      return true;
+    }
+    return false;
+  }
+
+  // ----- virtio implementation -----
+  uint64_t virtio_device_features(uint32_t slot, uint32_t sel) {
+    VirtioMmio& v = vdev[slot];
+    if (sel == 1) return 1ULL; // VIRTIO_F_VERSION_1 (bit 32)
+    if (sel != 0) return 0;
+    if (v.device_id == 2) { // blk
+      uint64_t f = (1ULL << 6) | (1ULL << 9); // BLK_SIZE | FLUSH
+      if (v.disk_ro) f |= (1ULL << 5);        // BLK_RO
+      return f;
+    }
+    if (v.device_id == 1) { // net
+      return (1ULL << 5) | (1ULL << 16); // MAC | STATUS
+    }
+    return 0; // rng
+  }
+
+  uint32_t virtio_read(uint32_t slot, uint64_t off, unsigned size) {
+    VirtioMmio& v = vdev[slot];
+    (void)size;
+    switch (off) {
+      case 0x000: return 0x74726976u; // "virt"
+      case 0x004: return 2u;          // modern
+      case 0x008: return v.device_id;
+      case 0x00c: return 0x554d4551u; // "QEMU"
+      case 0x010: return (uint32_t)virtio_device_features(slot, v.device_features_sel);
+      case 0x014: return 0;
+      case 0x020: return (uint32_t)(v.driver_features >> 32);
+      case 0x024: return 0;
+      case 0x030: return v.queue_sel;
+      case 0x034: return 256; // QueueNumMax
+      case 0x038: return v.q[v.queue_sel & 1].num;
+      case 0x044: return v.q[v.queue_sel & 1].ready ? 1u : 0u;
+      case 0x060: return v.interrupt_status;
+      case 0x070: return v.status;
+      case 0x080: return (uint32_t)(v.q[v.queue_sel & 1].desc & 0xFFFFFFFFu);
+      case 0x084: return (uint32_t)(v.q[v.queue_sel & 1].desc >> 32);
+      case 0x090: return (uint32_t)(v.q[v.queue_sel & 1].avail & 0xFFFFFFFFu);
+      case 0x094: return (uint32_t)(v.q[v.queue_sel & 1].avail >> 32);
+      case 0x0a0: return (uint32_t)(v.q[v.queue_sel & 1].used & 0xFFFFFFFFu);
+      case 0x0a4: return (uint32_t)(v.q[v.queue_sel & 1].used >> 32);
+      case 0x0fc: return v.config_generation;
+      default: break;
+    }
+    if (off >= 0x100) {
+      uint64_t coff = off - 0x100;
+      if (v.device_id == 2) { // blk config
+        if (coff == 0x00) return (uint32_t)(v.disk_sectors & 0xFFFFFFFFu);
+        if (coff == 0x04) return (uint32_t)(v.disk_sectors >> 32);
+        if (coff == 0x14) return 512; // blk_size
+        return 0;
+      }
+      if (v.device_id == 1) { // net config
+        if (coff < 6) return v.mac[coff];
+        if (coff == 6) return (v.link_up ? 1u : 0u); // status u16
+        if (coff == 8) return 1u; // max_virtqueue_pairs
+        if (coff == 10) return 1500u; // mtu
+        return 0;
+      }
+      return 0;
+    }
+    return 0;
+  }
+
+  void virtio_reset(uint32_t slot) {
+    VirtioMmio& v = vdev[slot];
+    v.status = 0;
+    v.driver_features = 0;
+    v.device_features_sel = 0;
+    v.driver_features_sel = 0;
+    v.queue_sel = 0;
+    v.interrupt_status = 0;
+    for (int i = 0; i < 2; ++i) v.q[i] = Virtqueue();
+    gic.set_level(v.irq, false);
+  }
+
+  void virtio_write(uint32_t slot, uint64_t off, unsigned size, uint32_t val) {
+    VirtioMmio& v = vdev[slot];
+    (void)size;
+    Virtqueue& q = v.q[v.queue_sel & 1];
+    switch (off) {
+      case 0x014: v.device_features_sel = val; return;
+      case 0x020:
+        v.driver_features = (v.driver_features & ~0xFFFFFFFFULL) | val;
+        return;
+      case 0x024: v.driver_features_sel = val; return;
+      case 0x030: v.queue_sel = val; return;
+      case 0x038: q.num = val > 256 ? 256 : val; return;
+      case 0x044:
+        if (val == 0) {
+          q.ready = false;
+        } else {
+          q.ready = true;
+          q.last_avail = 0;
+          q.used_idx = ram_rd16(q.used + 2);
+        }
+        return;
+      case 0x050:
+        process_queue(slot, val);
+        return;
+      case 0x064:
+        v.interrupt_status &= ~val;
+        if (v.interrupt_status == 0) gic.set_level(v.irq, false);
+        return;
+      case 0x070:
+        if (val == 0) {
+          virtio_reset(slot);
+        } else {
+          v.status = val;
+        }
+        return;
+      case 0x080:
+        q.desc = (q.desc & ~0xFFFFFFFFULL) | val;
+        return;
+      case 0x084: q.desc = (q.desc & 0xFFFFFFFFULL) | ((uint64_t)val << 32); return;
+      case 0x090: q.avail = (q.avail & ~0xFFFFFFFFULL) | val; return;
+      case 0x094: q.avail = (q.avail & 0xFFFFFFFFULL) | ((uint64_t)val << 32); return;
+      case 0x0a0: q.used = (q.used & ~0xFFFFFFFFULL) | val; return;
+      case 0x0a4: q.used = (q.used & 0xFFFFFFFFULL) | ((uint64_t)val << 32); return;
+      default: return;
+    }
+  }
+
+  void virtio_complete(VirtioMmio& v, Virtqueue& q, uint32_t head, uint32_t len) {
+    if (q.used == 0) return;
+    uint32_t slot_idx = q.used_idx % q.num;
+    uint8_t* entry = ram_at(q.used + 4 + 8ULL * slot_idx, 8);
+    if (!entry) return;
+    gpuvm_wr32(entry, head);
+    gpuvm_wr32(entry + 4, len);
+    q.used_idx = (uint16_t)(q.used_idx + 1);
+    ram_wr16(q.used + 2, q.used_idx);
+    v.interrupt_status |= 1u;
+    gic.set_level(v.irq, true);
+  }
+
+  // Walk a descriptor chain, collecting up to max entries.
+  struct Desc {
+    uint64_t addr;
+    uint32_t len;
+    uint16_t flags;
+    uint16_t next;
+  };
+  bool read_desc(Virtqueue& q, uint32_t idx, Desc& d) {
+    if (idx >= q.num) return false;
+    uint8_t* p = ram_at(q.desc + 16ULL * idx, 16);
+    if (!p) return false;
+    d.addr = gpuvm_rd64(p);
+    d.len = gpuvm_rd32(p + 8);
+    d.flags = gpuvm_rd16(p + 12);
+    d.next = gpuvm_rd16(p + 14);
+    return true;
+  }
+
+  bool descriptor_ok(Virtqueue& q, const Desc& d) {
+    (void)q;
+    return ram_at(d.addr, d.len) != nullptr;
+  }
+
+  void process_queue(uint32_t slot, uint32_t qidx) {
+    VirtioMmio& v = vdev[slot];
+    if (qidx > 1) return;
+    Virtqueue& q = v.q[qidx];
+    if (!q.ready || q.num == 0 || q.desc == 0 || q.avail == 0 || q.used == 0) return;
+    uint16_t avail_idx = ram_rd16(q.avail + 2);
+    while (q.last_avail != avail_idx) {
+      uint16_t ridx = (uint16_t)(q.last_avail % q.num);
+      uint32_t head = ram_rd16(q.avail + 4 + 2ULL * ridx);
+      q.last_avail = (uint16_t)(q.last_avail + 1);
+      if (v.device_id == 2) {
+        handle_blk(v, q, head);
+      } else if (v.device_id == 4) {
+        handle_rng(v, q, head);
+      } else if (v.device_id == 1) {
+        if (qidx == 1) handle_net_tx(v, q, head);
+        // RX (qidx 0) is filled by net_receive()
+      }
+      // re-read avail idx in case guest added more? keep snapshot for now
+    }
+  }
+
+  void handle_blk(VirtioMmio& v, Virtqueue& q, uint32_t head) {
+    Desc chain[64];
+    uint32_t n = 0;
+    uint32_t idx = head;
+    while (n < 64) {
+      Desc d;
+      if (!read_desc(q, idx, d)) break;
+      chain[n++] = d;
+      if ((d.flags & 1u) == 0) break;
+      idx = d.next;
+    }
+    if (n < 2) {
+      // malformed: complete with error status if possible
+      virtio_complete(v, q, head, 0);
+      return;
+    }
+    const Desc& hdr = chain[0];
+    if (hdr.len < 16 || !descriptor_ok(q, hdr)) {
+      virtio_complete(v, q, head, 0);
+      return;
+    }
+    uint8_t hdrbuf[16];
+    ram_read_bytes(hdr.addr, hdrbuf, 16);
+    uint32_t type = gpuvm_rd32(hdrbuf);
+    uint64_t sector = gpuvm_rd64(hdrbuf + 8);
+    // Last descriptor is the 1-byte status.
+    Desc status_desc = chain[n - 1];
+    bool has_status = (status_desc.flags & 2u) && status_desc.len >= 1 &&
+                      ram_at(status_desc.addr, 1) != nullptr;
+    uint32_t data_count = has_status ? n - 2 : n - 1;
+    uint8_t status_val = 0; // OK
+    uint32_t total_written = 0;
+    uint64_t offset = sector * 512ULL;
+    if (type == 0) { // IN: read from disk into guest buffers
+      for (uint32_t i = 1; i < 1 + data_count; ++i) {
+        const Desc& d = chain[i];
+        if (d.len == 0) continue;
+        if (!descriptor_ok(q, d)) { status_val = 1; break; }
+        ssize_t got = ::pread(v.disk_fd, ram_at(d.addr, d.len), d.len, (off_t)offset);
+        if (got < 0) { status_val = 1; break; }
+        // zero-fill short reads
+        if ((uint32_t)got < d.len) {
+          memset(ram_at(d.addr, d.len) + got, 0, d.len - (size_t)got);
+        }
+        offset += d.len;
+        total_written += (uint32_t)got;
+      }
+    } else if (type == 1) { // OUT: write guest buffers to disk
+      if (v.disk_ro) {
+        status_val = 1;
+      } else {
+        for (uint32_t i = 1; i < 1 + data_count; ++i) {
+          const Desc& d = chain[i];
+          if (d.len == 0) continue;
+          if (!descriptor_ok(q, d)) { status_val = 1; break; }
+          ssize_t put = ::pwrite(v.disk_fd, ram_at(d.addr, d.len), d.len, (off_t)offset);
+          if (put != (ssize_t)d.len) { status_val = 1; break; }
+          offset += d.len;
+        }
+      }
+    } else if (type == 8) { // FLUSH
+      if (!v.disk_ro && v.disk_fd >= 0) ::fsync(v.disk_fd);
+    } else {
+      status_val = 2; // UNSUPP
+    }
+    if (has_status) ram_write_bytes(status_desc.addr, &status_val, 1);
+    virtio_complete(v, q, head, total_written);
+  }
+
+  void handle_rng(VirtioMmio& v, Virtqueue& q, uint32_t head) {
+    uint32_t idx = head;
+    uint32_t total = 0;
+    for (uint32_t steps = 0; steps < 64; ++steps) {
+      Desc d;
+      if (!read_desc(q, idx, d)) break;
+      if ((d.flags & 2u) && d.len > 0 && descriptor_ok(q, d)) {
+        uint8_t* dst = ram_at(d.addr, d.len);
+        size_t got = 0;
+        while (got < d.len) {
+          ssize_t r = ::getrandom(dst + got, d.len - got, 0);
+          if (r <= 0) break;
+          got += (size_t)r;
+        }
+        total += (uint32_t)got;
+      }
+      if ((d.flags & 1u) == 0) break;
+      idx = d.next;
+    }
+    virtio_complete(v, q, head, total);
+  }
+
+  void handle_net_tx(VirtioMmio& v, Virtqueue& q, uint32_t head) {
+    (void)v;
+    // First descriptor is the 12-byte virtio-net header; remaining are frame bytes.
+    Desc first;
+    if (!read_desc(q, head, first)) {
+      virtio_complete(v, q, head, 0);
+      return;
+    }
+    std::vector<uint8_t> frame;
+    uint32_t idx = head;
+    bool first_desc = true;
+    for (uint32_t steps = 0; steps < 64; ++steps) {
+      Desc d;
+      if (!read_desc(q, idx, d)) break;
+      if (descriptor_ok(q, d)) {
+        const uint8_t* src = ram_at(d.addr, d.len);
+        uint32_t skip = 0;
+        uint32_t start = 0;
+        if (first_desc) {
+          skip = d.len < 12 ? d.len : 12;
+          start = skip;
+          first_desc = false;
+        }
+        if (d.len > start) frame.insert(frame.end(), src + start, src + d.len);
+      }
+      if ((d.flags & 1u) == 0) break;
+      idx = d.next;
+    }
+    if (net && !frame.empty()) net->send(frame.data(), frame.size());
+    virtio_complete(v, q, head, 0);
+  }
+
+  // Host/network backend injects an Ethernet frame into the guest RX queue (q0).
+  bool net_receive(const uint8_t* pkt, size_t len) {
+    for (uint32_t s = 0; s < vdev_count; ++s) {
+      VirtioMmio& v = vdev[s];
+      if (v.device_id != 1) continue;
+      Virtqueue& q = v.q[0];
+      if (!q.ready || q.num == 0) return false;
+      uint16_t avail_idx = ram_rd16(q.avail + 2);
+      if (q.last_avail == avail_idx) return false;
+      uint16_t ridx = (uint16_t)(q.last_avail % q.num);
+      uint32_t head = ram_rd16(q.avail + 4 + 2ULL * ridx);
+      q.last_avail = (uint16_t)(q.last_avail + 1);
+      // Write 12-byte header + frame across descriptor chain.
+      std::vector<uint8_t> out(12 + len, 0);
+      memcpy(out.data() + 12, pkt, len);
+      uint32_t offset = 0;
+      uint32_t idx = head;
+      uint32_t used_len = 0;
+      for (uint32_t steps = 0; steps < 64 && offset < out.size(); ++steps) {
+        Desc d;
+        if (!read_desc(q, idx, d)) break;
+        if ((d.flags & 2u) && descriptor_ok(q, d) && d.len > 0) {
+          uint32_t take = (uint32_t)(out.size() - offset);
+          if (take > d.len) take = d.len;
+          ram_write_bytes(d.addr, out.data() + offset, take);
+          offset += take;
+          used_len += take;
+        }
+        if ((d.flags & 1u) == 0) break;
+        idx = d.next;
+      }
+      virtio_complete(v, q, head, used_len);
+      return offset == out.size();
+    }
+    return false;
+  }
+};
+
+} // namespace gpuvm

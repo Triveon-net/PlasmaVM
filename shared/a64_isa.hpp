@@ -101,6 +101,14 @@ struct A64State {
   uint64_t undef_pc;
   uint32_t undef_inst;
   uint64_t undef_count;
+  uint64_t sysreg_unknown_count;
+  uint32_t sysreg_unknown_last;
+  uint64_t sysreg_unknown_pc;
+  uint64_t exc_count;
+  uint32_t exc_last_esr;
+  uint64_t exc_last_elr;
+  uint64_t exc_last_far;
+  uint64_t exc_last_vec;
 };
 
 GPUVM_HD void a64_init(A64State& s) {
@@ -163,6 +171,14 @@ GPUVM_HD void a64_init(A64State& s) {
   s.undef_pc = 0;
   s.undef_inst = 0;
   s.undef_count = 0;
+  s.sysreg_unknown_count = 0;
+  s.sysreg_unknown_last = 0;
+  s.sysreg_unknown_pc = 0;
+  s.exc_count = 0;
+  s.exc_last_esr = 0;
+  s.exc_last_elr = 0;
+  s.exc_last_far = 0;
+  s.exc_last_vec = 0;
 }
 
 // ---------- scalar FP helpers ----------
@@ -339,6 +355,17 @@ GPUVM_HD uint64_t ror_width(uint64_t v, uint32_t r, unsigned width) {
   return ((v >> r) | (v << (width - r))) & mask;
 }
 
+GPUVM_HD uint64_t mul64_hi(uint64_t a, uint64_t b) {
+  uint64_t alo = (uint32_t)a, ahi = a >> 32;
+  uint64_t blo = (uint32_t)b, bhi = b >> 32;
+  uint64_t p0 = alo * blo;
+  uint64_t p1 = alo * bhi;
+  uint64_t p2 = ahi * blo;
+  uint64_t p3 = ahi * bhi;
+  uint64_t mid = (p0 >> 32) + (uint32_t)p1 + (uint32_t)p2;
+  return p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+}
+
 GPUVM_HD uint64_t replicate_bits(uint64_t elem, unsigned esize, unsigned width) {
   uint64_t res = 0;
   uint64_t m = ones(esize);
@@ -407,6 +434,11 @@ GPUVM_HD void restore_daif_spsr(A64State& s, uint32_t spsr) {
 // 0x100 FIQ, 0x180 SError. Uses current EL/SP selection for the vector offset.
 GPUVM_HD void a64_deliver(A64State& s, uint32_t vec_type, uint32_t esr, uint64_t far,
                           uint64_t elr) {
+  s.exc_count++;
+  s.exc_last_esr = esr;
+  s.exc_last_elr = elr;
+  s.exc_last_far = far;
+  s.exc_last_vec = (s.vbar_el1 & ~0x7FFULL) + vec_type;
   bool from_el0 = (s.el == 0);
   uint32_t off = from_el0 ? 0x400u : (s.sp_sel ? 0x200u : 0x000u);
   s.spsr_el1 = pstate_bits(s);
@@ -464,7 +496,8 @@ GPUVM_HD bool a64_translate(A64State& s, uint64_t va, bool write, bool fetch,
     dfsc = 0x04u;
     return false;
   }
-  if (((tcr >> 30) & 3u) != 0 && upper) {
+  // TG1 encodes 4 KiB as 2 (unlike TG0, where 4 KiB is 0).
+  if (((tcr >> 30) & 3u) != 2 && upper) {
     dfsc = 0x04u;
     return false;
   }
@@ -995,7 +1028,39 @@ GPUVM_HD bool a64_step(A64State& s) {
     uint32_t rs = (inst >> 16) & 0x1Fu;
     uint32_t rn = (inst >> 5) & 0x1Fu;
     uint32_t rt = inst & 0x1Fu;
-    if (o1) GV_UNDEF(); // pair exclusives / LDAPR variants unsupported
+    if (o1) {
+      // Exclusive pair: LDXP/LDAXP/STXP/STLXP.
+      if (size < 2u) GV_UNDEF();
+      uint32_t rt2 = (inst >> 10) & 0x1Fu;
+      uint64_t base = read_gpr(s, rn, false, true);
+      unsigned total = nbytes * 2u;
+      uint64_t mask = ones(nbytes * 8u);
+      if (L) {
+        uint64_t v1 = 0, v2 = 0;
+        if (!mem_read(s, base, nbytes, v1) ||
+            !mem_read(s, base + nbytes, nbytes, v2)) {
+          GV_FAULT(base);
+        }
+        write_gpr(s, rt, v1 & mask, false, size == 3);
+        write_gpr(s, rt2, v2 & mask, false, size == 3);
+        s.excl_valid = 1;
+        s.excl_addr = base;
+        s.excl_size = total;
+      } else {
+        uint64_t v1 = read_gpr(s, rt, false, size == 3) & mask;
+        uint64_t v2 = read_gpr(s, rt2, false, size == 3) & mask;
+        bool ok = (s.excl_valid != 0) && (s.excl_addr == base) && (s.excl_size == total);
+        if (ok) {
+          if (!mem_write(s, base, nbytes, v1) ||
+              !mem_write(s, base + nbytes, nbytes, v2)) {
+            GV_FAULT(base);
+          }
+        }
+        s.excl_valid = 0;
+        write_gpr(s, rs, ok ? 0ULL : 1ULL, false, false);
+      }
+      return true;
+    }
     uint64_t base = read_gpr(s, rn, false, true);
     uint64_t addr = base; // single-register form has no offset
     if (L) {
@@ -1058,7 +1123,6 @@ GPUVM_HD bool a64_step(A64State& s) {
     uint32_t imm12 = (inst >> 10) & 0xFFFu;
     uint32_t rn = (inst >> 5) & 0x1Fu;
     uint32_t rd = inst & 0x1Fu;
-    if (!is64 && shift12) GV_UNDEF();
     uint64_t imm = shift12 ? ((uint64_t)imm12 << 12) : (uint64_t)imm12;
     uint64_t a = read_gpr(s, rn, true, is64);
     uint64_t res = is_sub ? sub_with_carry(s, a, imm, 1, is64, setflags)
@@ -1076,7 +1140,8 @@ GPUVM_HD bool a64_step(A64State& s) {
     uint32_t imms = (inst >> 10) & 0x3Fu;
     uint32_t rn = (inst >> 5) & 0x1Fu;
     uint32_t rd = inst & 0x1Fu;
-    if ((is64 ? 1u : 0u) != N) GV_UNDEF();
+    // Note: for 64-bit forms N may be 0 when the element size is < 64 and the
+    // element pattern is replicated across the full register.
     uint64_t imm = 0;
     if (!decode_logical_imm(N, immr, imms, is64, imm)) GV_UNDEF();
     uint64_t a = read_gpr(s, rn, false, is64);
@@ -1249,17 +1314,19 @@ GPUVM_HD bool a64_step(A64State& s) {
   }
 
   // Conditional compare (immediate): bits 28-21 = 11010010, bit 30 = op, bit 11 = 0? (immediate form).
-  if ((inst & 0x3FE00C00u) == 0x3A400000u) {
+  if ((inst & 0x3FE00400u) == 0x3A400000u) {
     bool is64 = (inst >> 31) & 1u;
-    bool is_neg = ((inst >> 30) & 1u) != 0; // 1 = CCMN (add), 0 = CCMP (sub)
+    bool is_ccmp = ((inst >> 30) & 1u) != 0; // 1 = CCMP (sub), 0 = CCMN (add)
+    bool is_imm = ((inst >> 11) & 1u) != 0;
     uint32_t rn = (inst >> 5) & 0x1Fu;
     uint32_t nzcv_imm = inst & 0xFu;
     uint32_t cond = (inst >> 12) & 0xFu;
-    uint32_t imm5 = (inst >> 16) & 0x1Fu;
+    uint32_t op2 = (inst >> 16) & 0x1Fu;
     if (condition_holds(s, cond)) {
       uint64_t a = read_gpr(s, rn, false, is64);
-      if (is_neg) add_with_carry(s, a, (uint64_t)imm5, 0, is64, true);
-      else sub_with_carry(s, a, (uint64_t)imm5, 1, is64, true);
+      uint64_t b = is_imm ? (uint64_t)op2 : read_gpr(s, op2, false, is64);
+      if (is_ccmp) sub_with_carry(s, a, b, 1, is64, true);
+      else add_with_carry(s, a, b, 0, is64, true);
     } else {
       set_nzcv(s, nzcv_imm);
     }
@@ -1397,6 +1464,19 @@ GPUVM_HD bool a64_step(A64State& s) {
       uint64_t acc = read_gpr(s, ra, false, true);
       uint64_t prod = a * b;
       res = o0 ? (acc - prod) : (acc + prod);
+    } else if (op31 == 2) { // SMULH (high 64 bits of signed 64x64)
+      if (!is64) GV_UNDEF();
+      uint64_t a = read_gpr(s, rn, false, true);
+      uint64_t b = read_gpr(s, rm, false, true);
+      uint64_t hi = mul64_hi(a, b);
+      if (a >> 63) hi -= b;
+      if (b >> 63) hi -= a;
+      res = hi;
+    } else if (op31 == 6) { // UMULH (high 64 bits of unsigned 64x64)
+      if (!is64) GV_UNDEF();
+      uint64_t a = read_gpr(s, rn, false, true);
+      uint64_t b = read_gpr(s, rm, false, true);
+      res = mul64_hi(a, b);
     } else {
       GV_UNDEF();
     }
@@ -1492,6 +1572,79 @@ GPUVM_HD bool a64_step(A64State& s) {
     return true;
   }
 
+  // SIMD&FP load/store register pair (S/D/Q): bits 29-26 = 1011.
+  if ((inst & 0x3C000000u) == 0x2C000000u) {
+    uint32_t opc = (inst >> 30) & 3u;
+    if (opc == 3u) GV_UNDEF();
+    unsigned elemsize = 4u << opc; // 0=S(4), 1=D(8), 2=Q(16)
+    bool L = ((inst >> 22) & 1u) != 0;
+    uint32_t mode = (inst >> 23) & 3u;
+    uint32_t rt2 = (inst >> 10) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rt = inst & 0x1Fu;
+    int64_t imm7 = (int64_t)sext((inst >> 15) & 0x7F, 7);
+    int64_t offset = imm7 * (int64_t)elemsize;
+    uint64_t base = read_gpr(s, rn, true, true);
+    uint64_t addr = base + (uint64_t)offset;
+    uint64_t access_addr = (mode == 1) ? base : addr;
+    if (L) {
+      if (opc == 2u) { // two Q registers
+        uint64_t a_lo = 0, a_hi = 0, b_lo = 0, b_hi = 0;
+        if (!mem_read(s, access_addr, 8, a_lo) ||
+            !mem_read(s, access_addr + 8, 8, a_hi) ||
+            !mem_read(s, access_addr + 16, 8, b_lo) ||
+            !mem_read(s, access_addr + 24, 8, b_hi)) {
+          GV_FAULT(access_addr);
+        }
+        s.vlo[rt] = a_lo;
+        s.vhi[rt] = a_hi;
+        s.vlo[rt2] = b_lo;
+        s.vhi[rt2] = b_hi;
+      } else if (opc == 1u) { // two D registers
+        uint64_t a = 0, b = 0;
+        if (!mem_read(s, access_addr, 8, a) || !mem_read(s, access_addr + 8, 8, b))
+          GV_FAULT(access_addr);
+        s.vlo[rt] = a;
+        s.vhi[rt] = 0;
+        s.vlo[rt2] = b;
+        s.vhi[rt2] = 0;
+      } else { // two S registers
+        uint64_t a = 0, b = 0;
+        if (!mem_read(s, access_addr, 4, a) || !mem_read(s, access_addr + 4, 4, b))
+          GV_FAULT(access_addr);
+        s.vlo[rt] = a & 0xFFFFFFFFULL;
+        s.vhi[rt] = 0;
+        s.vlo[rt2] = b & 0xFFFFFFFFULL;
+        s.vhi[rt2] = 0;
+      }
+    } else {
+      if (opc == 2u) {
+        if (!mem_write(s, access_addr, 8, s.vlo[rt]) ||
+            !mem_write(s, access_addr + 8, 8, s.vhi[rt]) ||
+            !mem_write(s, access_addr + 16, 8, s.vlo[rt2]) ||
+            !mem_write(s, access_addr + 24, 8, s.vhi[rt2])) {
+          GV_FAULT(access_addr);
+        }
+      } else if (opc == 1u) {
+        if (!mem_write(s, access_addr, 8, s.vlo[rt]) ||
+            !mem_write(s, access_addr + 8, 8, s.vlo[rt2])) {
+          GV_FAULT(access_addr);
+        }
+      } else {
+        if (!mem_write(s, access_addr, 4, s.vlo[rt] & 0xFFFFFFFFULL) ||
+            !mem_write(s, access_addr + 4, 4, s.vlo[rt2] & 0xFFFFFFFFULL)) {
+          GV_FAULT(access_addr);
+        }
+      }
+    }
+    if (mode == 1) {
+      write_gpr(s, rn, base + (uint64_t)offset, true, true);
+    } else if (mode == 3) {
+      write_gpr(s, rn, addr, true, true);
+    }
+    return true;
+  }
+
   // SIMD&FP load/store register (S/D scalars): bits 29-27 = 111, bit 26 = 1.
   if ((inst & 0x3C000000u) == 0x3C000000u) {
     uint32_t size = (inst >> 30) & 3u;
@@ -1562,6 +1715,101 @@ GPUVM_HD bool a64_step(A64State& s) {
     return true;
   }
 
+  // LSE atomic memory operations: LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/
+  // LDUMAX/LDUMIN/SWP (and the ST* store aliases with Rt = XZR).
+  if ((inst & 0x3F200C00u) == 0x38200000u) {
+    uint32_t size = (inst >> 30) & 3u;
+    unsigned nbytes = 1u << size;
+    unsigned bits = nbytes * 8u;
+    uint64_t mask = ones(bits);
+    uint32_t rs = (inst >> 16) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rt = inst & 0x1Fu;
+    uint32_t opc = (inst >> 12) & 0xFu;
+    if (opc > 8u) GV_UNDEF();
+    uint64_t addr = read_gpr(s, rn, true, true);
+    uint64_t val = read_gpr(s, rs, false, size == 3) & mask;
+    uint64_t raw = 0;
+    if (!mem_read(s, addr, nbytes, raw)) GV_FAULT(addr);
+    uint64_t old = raw & mask;
+    uint64_t neu = old;
+    switch (opc) {
+      case 0: neu = (old + val) & mask; break;
+      case 1: neu = (old & ~val) & mask; break;
+      case 2: neu = (old ^ val) & mask; break;
+      case 3: neu = (old | val) & mask; break;
+      case 4: {
+        int64_t a = (int64_t)sext(old, bits), b = (int64_t)sext(val, bits);
+        neu = (uint64_t)(a > b ? a : b) & mask;
+        break;
+      }
+      case 5: {
+        int64_t a = (int64_t)sext(old, bits), b = (int64_t)sext(val, bits);
+        neu = (uint64_t)(a < b ? a : b) & mask;
+        break;
+      }
+      case 6: neu = (old > val ? old : val) & mask; break;
+      case 7: neu = (old < val ? old : val) & mask; break;
+      default: neu = val; break; // SWP
+    }
+    if (!mem_write(s, addr, nbytes, neu)) GV_FAULT(addr);
+    write_gpr(s, rt, old, false, size == 3);
+    return true;
+  }
+
+  // LSE CAS / CASP (compare and swap).
+  if ((inst & 0x3FA07C00u) == 0x08A07C00u) {
+    uint32_t size = (inst >> 30) & 3u;
+    unsigned nbytes = 1u << size;
+    uint64_t mask = ones(nbytes * 8u);
+    uint32_t rs = (inst >> 16) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rt = inst & 0x1Fu;
+    uint64_t addr = read_gpr(s, rn, true, true);
+    uint64_t expected = read_gpr(s, rs, false, size == 3) & mask;
+    uint64_t newval = read_gpr(s, rt, false, size == 3) & mask;
+    uint64_t raw = 0;
+    if (!mem_read(s, addr, nbytes, raw)) GV_FAULT(addr);
+    uint64_t old = raw & mask;
+    if (old == expected) {
+      if (!mem_write(s, addr, nbytes, newval)) GV_FAULT(addr);
+    }
+    write_gpr(s, rs, old, false, size == 3);
+    return true;
+  }
+  if ((inst & 0x3FA07C00u) == 0x08207C00u) { // CASP (pair)
+    uint32_t sz = (inst >> 30) & 3u;
+    if (sz > 1u) GV_UNDEF();
+    bool is64 = (sz == 1u);
+    unsigned nbytes = is64 ? 8u : 4u;
+    uint64_t mask = is64 ? ~0ULL : 0xFFFFFFFFULL;
+    uint32_t rs = (inst >> 16) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rt = inst & 0x1Fu;
+    if ((rs & 1u) || (rt & 1u) || rs == 31 || rt == 31) GV_UNDEF();
+    uint64_t addr = read_gpr(s, rn, true, true);
+    uint64_t exp0 = read_gpr(s, rs, false, is64) & mask;
+    uint64_t exp1 = read_gpr(s, rs + 1, false, is64) & mask;
+    uint64_t new0 = read_gpr(s, rt, false, is64) & mask;
+    uint64_t new1 = read_gpr(s, rt + 1, false, is64) & mask;
+    uint64_t old0 = 0, old1 = 0;
+    if (!mem_read(s, addr, nbytes, old0) ||
+        !mem_read(s, addr + nbytes, nbytes, old1)) {
+      GV_FAULT(addr);
+    }
+    old0 &= mask;
+    old1 &= mask;
+    if (old0 == exp0 && old1 == exp1) {
+      if (!mem_write(s, addr, nbytes, new0) ||
+          !mem_write(s, addr + nbytes, nbytes, new1)) {
+        GV_FAULT(addr);
+      }
+    }
+    write_gpr(s, rs, old0, false, is64);
+    write_gpr(s, rs + 1, old1, false, is64);
+    return true;
+  }
+
   // Load/store register (single): bits 29-27 = 111, bit 26 = 0.
   if ((inst & 0x3C000000u) == 0x38000000u) {
     uint32_t size = (inst >> 30) & 3u;
@@ -1569,6 +1817,8 @@ GPUVM_HD bool a64_step(A64State& s) {
     uint32_t opc = (inst >> 22) & 3u;
     uint32_t rt = inst & 0x1Fu;
     uint32_t rn = (inst >> 5) & 0x1Fu;
+    // PRFM (immediate / unscaled / register offset): prefetch hint, no-op.
+    if (size == 3u && opc == 2u) return true;
     uint64_t base = read_gpr(s, rn, true, true);
 
     if (((inst >> 24) & 3u) == 1u) {
@@ -1592,9 +1842,9 @@ GPUVM_HD bool a64_step(A64State& s) {
     }
 
     if (((inst >> 24) & 3u) == 0u && (((inst >> 21) & 1u) == 0u)) {
-      // Unscaled immediate / post-index / pre-index.
+      // Unscaled immediate / post-index / pre-index / unprivileged (LDTR/STTR).
+      // idx_mode 2 (STTR/LDTR) is treated like an unscaled offset access.
       uint32_t idx_mode = (inst >> 10) & 3u;
-      if (idx_mode == 2u) GV_UNDEF(); // LDTR/STTR style is not supported
       int64_t imm9 = (int64_t)sext((inst >> 12) & 0x1FF, 9);
       uint64_t addr = base + (uint64_t)imm9;
       uint64_t access_addr = (idx_mode == 1u) ? base : addr; // 01 = post-index
@@ -2214,6 +2464,15 @@ GPUVM_HD bool a64_step(A64State& s) {
       return true;
     }
     if (op0 == 3 && op1 == 0 && crn == 0 && crm == 7 && op2 == 2) { // ID_AA64MMFR2_EL1
+      if (L) write_gpr(s, rt, 0ULL, false, true);
+      return true;
+    }
+    if (s.sys_mode) {
+      // Unknown/unsupported (mostly debug/PMU) system registers are ignored:
+      // writes are dropped and reads return zero. Track them for diagnostics.
+      s.sysreg_unknown_count++;
+      s.sysreg_unknown_last = inst;
+      s.sysreg_unknown_pc = cur_pc;
       if (L) write_gpr(s, rt, 0ULL, false, true);
       return true;
     }
