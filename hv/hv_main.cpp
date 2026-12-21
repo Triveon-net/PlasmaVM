@@ -389,7 +389,7 @@ int main(int argc, char** argv) {
               (unsigned long long)s.exc_count, (unsigned long long)s.undef_count,
               m.uart.log.size());
     }
-    if (trace && s.exc_count != excBefore && s.exc_count <= 20) {
+    if (trace && s.exc_count != excBefore) {
       fprintf(stderr,
               "[hv] EXC #%llu esr=0x%08x elr=0x%llx far=0x%llx vec=0x%llx -> pc=0x%llx "
               "sctlr=0x%llx ttbr0=0x%llx ttbr1=0x%llx tcr=0x%llx vbar=0x%llx spsr=0x%llx\n",
