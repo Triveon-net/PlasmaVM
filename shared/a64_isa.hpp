@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cmath>
 
 #if defined(__CUDACC__)
 #define GPUVM_HD __host__ __device__ inline
@@ -39,6 +40,13 @@ struct A64State {
   uint8_t* ram;
   uint64_t ram_base;
   uint64_t ram_size;
+  // Local exclusive monitor (single vCPU); LDXR/STXR and CLREX use this.
+  uint64_t excl_addr;
+  uint32_t excl_valid;
+  uint32_t excl_size;
+  // 32 x 128-bit FP/SIMD registers (scalar subset uses vlo; Q uses vhi too).
+  uint64_t vlo[32];
+  uint64_t vhi[32];
 };
 
 GPUVM_HD void a64_init(A64State& s) {
@@ -52,7 +60,80 @@ GPUVM_HD void a64_init(A64State& s) {
   s.ram = nullptr;
   s.ram_base = 0;
   s.ram_size = 0;
+  s.excl_addr = 0;
+  s.excl_valid = 0;
+  s.excl_size = 0;
+  for (int i = 0; i < 32; ++i) {
+    s.vlo[i] = 0;
+    s.vhi[i] = 0;
+  }
 }
+
+// ---------- scalar FP helpers ----------
+
+union F32Bits {
+  uint32_t u;
+  float f;
+};
+
+union F64Bits {
+  uint64_t u;
+  double d;
+};
+
+GPUVM_HD float f32_from_bits(uint32_t u) {
+  F32Bits c;
+  c.u = u;
+  return c.f;
+}
+
+GPUVM_HD uint32_t f32_to_bits(float f) {
+  F32Bits c;
+  c.f = f;
+  return c.u;
+}
+
+GPUVM_HD double f64_from_bits(uint64_t u) {
+  F64Bits c;
+  c.u = u;
+  return c.d;
+}
+
+GPUVM_HD uint64_t f64_to_bits(double d) {
+  F64Bits c;
+  c.d = d;
+  return c.u;
+}
+
+GPUVM_HD float read_fp_s(const A64State& s, uint32_t r) {
+  return f32_from_bits((uint32_t)s.vlo[r]);
+}
+
+GPUVM_HD double read_fp_d(const A64State& s, uint32_t r) {
+  return f64_from_bits(s.vlo[r]);
+}
+
+GPUVM_HD void write_fp_s(A64State& s, uint32_t r, float v) {
+  s.vlo[r] = (uint64_t)f32_to_bits(v);
+  s.vhi[r] = 0;
+}
+
+GPUVM_HD void write_fp_d(A64State& s, uint32_t r, double v) {
+  s.vlo[r] = f64_to_bits(v);
+  s.vhi[r] = 0;
+}
+
+#if defined(__CUDACC__)
+#define GPUVM_FP_SQRT(x) sqrt(x)
+#define GPUVM_FP_SQRTF(x) sqrtf(x)
+#define GPUVM_FP_FABS(x) fabs(x)
+#define GPUVM_FP_FABSF(x) fabsf(x)
+#else
+#define GPUVM_FP_SQRT(x) std::sqrt(x)
+#define GPUVM_FP_SQRTF(x) std::sqrt(x)
+#define GPUVM_FP_FABS(x) std::fabs(x)
+#define GPUVM_FP_FABSF(x) std::fabs(x)
+#endif
 
 // ---------- bit helpers ----------
 
@@ -381,9 +462,54 @@ GPUVM_HD bool a64_step(A64State& s) {
     return false;
   }
 
+  // CLREX: clear the local exclusive monitor.
+  if (inst == 0xD5033F5Fu) {
+    s.excl_valid = 0;
+    return true;
+  }
+
   // Hints (NOP/YIELD/WFE/WFI/SEV) and barriers (DMB/DSB/ISB): no-ops for now.
   if ((inst & 0xFFFFF01Fu) == 0xD503201Fu) return true;
   if ((inst & 0xFFFFF000u) == 0xD5033000u) return true;
+
+  // Load/store exclusive and load-acquire/store-release (single register).
+  if (((inst >> 24) & 0x3Fu) == 0x08u) {
+    uint32_t size = (inst >> 30) & 3u;
+    unsigned nbytes = 1u << size;
+    bool o2 = ((inst >> 23) & 1u) != 0;
+    bool L = ((inst >> 22) & 1u) != 0;
+    bool o1 = ((inst >> 21) & 1u) != 0;
+    uint32_t rs = (inst >> 16) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rt = inst & 0x1Fu;
+    if (o1) GV_UNDEF(); // pair exclusives / LDAPR variants unsupported
+    uint64_t base = read_gpr(s, rn, false, true);
+    uint64_t addr = base; // single-register form has no offset
+    if (L) {
+      uint64_t raw = 0;
+      if (!mem_read(s, addr, nbytes, raw)) GV_FAULT(addr);
+      uint64_t res = (size == 3) ? raw : (raw & ones(nbytes * 8));
+      write_gpr(s, rt, res, false, size == 3);
+      if (!o2) {
+        s.excl_valid = 1;
+        s.excl_addr = addr;
+        s.excl_size = nbytes;
+      }
+    } else {
+      uint64_t v = read_gpr(s, rt, false, size == 3);
+      if (!o2) {
+        bool ok = (s.excl_valid != 0) && (s.excl_addr == addr) && (s.excl_size == nbytes);
+        if (ok) {
+          if (!mem_write(s, addr, nbytes, v)) GV_FAULT(addr);
+        }
+        s.excl_valid = 0;
+        write_gpr(s, rs, ok ? 0ULL : 1ULL, false, false);
+      } else {
+        if (!mem_write(s, addr, nbytes, v)) GV_FAULT(addr);
+      }
+    }
+    return true;
+  }
 
   // Move wide (MOVN/MOVZ/MOVK): bits 28-23 = 100101.
   if ((inst & 0x1F800000u) == 0x12800000u) {
@@ -766,7 +892,7 @@ GPUVM_HD bool a64_step(A64State& s) {
   }
 
   // Load register (literal): bits 29-27 = 011, bit 26 = 0.
-  if ((inst & 0x3C000000u) == 0x18000000u) {
+  if ((inst & 0x3F000000u) == 0x18000000u) {
     uint32_t opc = (inst >> 30) & 3u;
     uint64_t off = sext((uint64_t)((inst >> 5) & 0x7FFFFu) << 2, 21);
     uint32_t rt = inst & 0x1Fu;
@@ -782,6 +908,27 @@ GPUVM_HD bool a64_step(A64State& s) {
     } else { // LDRSW
       if (!mem_read(s, addr, 4, raw)) GV_FAULT(addr);
       write_gpr(s, rt, sext(raw, 32), false, true);
+    }
+    return true;
+  }
+
+  // SIMD&FP load register (literal): bits 29-27 = 011, bit 26 = 1.
+  if ((inst & 0x3F000000u) == 0x1C000000u && (((inst >> 30) & 3u) <= 1u)) {
+    uint32_t opc = (inst >> 30) & 3u;
+    uint64_t off = sext((uint64_t)((inst >> 5) & 0x7FFFFu) << 2, 21);
+    uint32_t rt = inst & 0x1Fu;
+    uint64_t addr = cur_pc + off;
+    uint64_t raw = 0;
+    if (opc == 1) { // LDR Dt
+      if (!mem_read(s, addr, 8, raw)) GV_FAULT(addr);
+      s.vlo[rt] = raw;
+      s.vhi[rt] = 0;
+    } else if (opc == 0) { // LDR St
+      if (!mem_read(s, addr, 4, raw)) GV_FAULT(addr);
+      s.vlo[rt] = raw & 0xFFFFFFFFULL;
+      s.vhi[rt] = 0;
+    } else {
+      GV_UNDEF();
     }
     return true;
   }
@@ -829,6 +976,57 @@ GPUVM_HD bool a64_step(A64State& s) {
     } else if (mode == 3) { // pre-index
       write_gpr(s, rn, addr, true, true);
     }
+    return true;
+  }
+
+  // SIMD&FP load/store register (S/D scalars): bits 29-27 = 111, bit 26 = 1.
+  if ((inst & 0x3C000000u) == 0x3C000000u) {
+    uint32_t size = (inst >> 30) & 3u;
+    uint32_t opc = (inst >> 22) & 3u;
+    uint32_t rt = inst & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    if (!((size == 2 || size == 3) && (opc == 0 || opc == 1))) GV_UNDEF();
+    bool is_d = (size == 3);
+    unsigned nbytes = is_d ? 8u : 4u;
+    bool is_load = (opc == 1);
+    uint64_t base = read_gpr(s, rn, true, true);
+    uint64_t addr = base;
+    uint64_t access_addr = base;
+    bool writeback = false;
+    uint64_t wb_val = base;
+    if (((inst >> 24) & 3u) == 1u) {
+      uint64_t imm12 = (inst >> 10) & 0xFFFu;
+      addr = base + (imm12 << size);
+      access_addr = addr;
+    } else if (((inst >> 24) & 3u) == 0u && (((inst >> 21) & 1u) == 0u)) {
+      uint32_t idx_mode = (inst >> 10) & 3u;
+      if (idx_mode == 2u) GV_UNDEF();
+      uint64_t off = sext((inst >> 12) & 0x1FF, 9);
+      addr = base + off;
+      access_addr = (idx_mode == 1u) ? base : addr;
+      if (idx_mode == 1u) { writeback = true; wb_val = base + off; }
+      else if (idx_mode == 3u) { writeback = true; wb_val = addr; }
+    } else if (((inst >> 24) & 3u) == 0u && (((inst >> 21) & 1u) != 0u)) {
+      uint32_t rm = (inst >> 16) & 0x1Fu;
+      uint32_t option = (inst >> 13) & 7u;
+      bool scaled = ((inst >> 12) & 1u) != 0;
+      uint64_t idx = extend_value(read_gpr(s, rm, false, true), option, true);
+      if (scaled) idx <<= size;
+      addr = base + idx;
+      access_addr = addr;
+    } else {
+      GV_UNDEF();
+    }
+    if (is_load) {
+      uint64_t raw = 0;
+      if (!mem_read(s, access_addr, nbytes, raw)) GV_FAULT(access_addr);
+      s.vlo[rt] = is_d ? raw : (raw & 0xFFFFFFFFULL);
+      s.vhi[rt] = 0;
+    } else {
+      uint64_t raw = is_d ? s.vlo[rt] : (s.vlo[rt] & 0xFFFFFFFFULL);
+      if (!mem_write(s, access_addr, nbytes, raw)) GV_FAULT(access_addr);
+    }
+    if (writeback) write_gpr(s, rn, wb_val, true, true);
     return true;
   }
 
@@ -913,6 +1111,154 @@ GPUVM_HD bool a64_step(A64State& s) {
       }
       return true;
     }
+  }
+
+  // FMOV between GPR and FP scalar registers.
+  if ((inst & 0x7F3E0000u) == 0x1E260000u) {
+    bool sf = (inst >> 31) & 1u;
+    bool is_d = (inst >> 22) & 1u;
+    bool to_fp = ((inst >> 16) & 1u) != 0;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rd = inst & 0x1Fu;
+    if (sf != is_d) GV_UNDEF();
+    if (to_fp) {
+      if (is_d) {
+        s.vlo[rd] = read_gpr(s, rn, false, true);
+      } else {
+        s.vlo[rd] = (uint64_t)(uint32_t)read_gpr(s, rn, false, false);
+      }
+      s.vhi[rd] = 0;
+    } else {
+      if (is_d) write_gpr(s, rd, s.vlo[rn], false, true);
+      else write_gpr(s, rd, (uint64_t)(uint32_t)s.vlo[rn], false, false);
+    }
+    return true;
+  }
+
+  // Scalar FP arithmetic (2 source): FADD/FSUB/FMUL/FDIV/FMAX/FMIN/FMAXNM/FMINNM.
+  if ((inst & 0xFF200C00u) == 0x1E200800u) {
+    bool is_d = (inst >> 22) & 1u;
+    uint32_t opcode = (inst >> 12) & 0xFu;
+    uint32_t rm = (inst >> 16) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rd = inst & 0x1Fu;
+    if (is_d) {
+      double a = read_fp_d(s, rn), b = read_fp_d(s, rm), res = 0.0;
+      if (opcode == 0) res = a * b;
+      else if (opcode == 1) res = a / b;
+      else if (opcode == 2) res = a + b;
+      else if (opcode == 3) res = a - b;
+      else if (opcode == 4) res = (a > b) ? a : b;
+      else if (opcode == 5) res = (a < b) ? a : b;
+      else if (opcode == 6) res = (a > b) ? a : b;
+      else if (opcode == 7) res = (a < b) ? a : b;
+      else GV_UNDEF();
+      write_fp_d(s, rd, res);
+    } else {
+      float a = read_fp_s(s, rn), b = read_fp_s(s, rm), res = 0.0f;
+      if (opcode == 0) res = a * b;
+      else if (opcode == 1) res = a / b;
+      else if (opcode == 2) res = a + b;
+      else if (opcode == 3) res = a - b;
+      else if (opcode == 4) res = (a > b) ? a : b;
+      else if (opcode == 5) res = (a < b) ? a : b;
+      else if (opcode == 6) res = (a > b) ? a : b;
+      else if (opcode == 7) res = (a < b) ? a : b;
+      else GV_UNDEF();
+      write_fp_s(s, rd, res);
+    }
+    return true;
+  }
+
+  // Scalar FP fused multiply-add: FMADD/FMSUB/FNMADD/FNMSUB.
+  if ((inst & 0xFF800000u) == 0x1F000000u) {
+    bool is_d = (inst >> 22) & 1u;
+    bool o1 = ((inst >> 21) & 1u) != 0;
+    uint32_t rm = (inst >> 16) & 0x1Fu;
+    bool o0 = ((inst >> 15) & 1u) != 0;
+    uint32_t ra = (inst >> 10) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rd = inst & 0x1Fu;
+    if (is_d) {
+      double a = read_fp_d(s, rn), b = read_fp_d(s, rm), c = read_fp_d(s, ra);
+      double p = a * b;
+      double res = o0 ? (c - p) : (c + p);
+      if (o1) res = -res;
+      write_fp_d(s, rd, res);
+    } else {
+      float a = read_fp_s(s, rn), b = read_fp_s(s, rm), c = read_fp_s(s, ra);
+      float p = a * b;
+      float res = o0 ? (c - p) : (c + p);
+      if (o1) res = -res;
+      write_fp_s(s, rd, res);
+    }
+    return true;
+  }
+
+  // FCMP/FCMpe (register).
+  if ((inst & 0xFF20FC0Fu) == 0x1E202000u) {
+    bool is_d = (inst >> 22) & 1u;
+    uint32_t rm = (inst >> 16) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    bool unordered, equal, less;
+    if (is_d) {
+      double a = read_fp_d(s, rn), b = read_fp_d(s, rm);
+      unordered = (a != a) || (b != b);
+      equal = !unordered && (a == b);
+      less = !unordered && (a < b);
+    } else {
+      float a = read_fp_s(s, rn), b = read_fp_s(s, rm);
+      unordered = (a != a) || (b != b);
+      equal = !unordered && (a == b);
+      less = !unordered && (a < b);
+    }
+    uint32_t nzcv;
+    if (unordered) nzcv = 0x3u;      // C=1,V=1
+    else if (equal) nzcv = 0x6u;     // Z=1,C=1
+    else if (less) nzcv = 0x8u;      // N=1
+    else nzcv = 0x2u;                // greater: C=1
+    set_nzcv(s, nzcv);
+    return true;
+  }
+
+  // FCSEL.
+  if ((inst & 0xFF200C00u) == 0x1E200C00u) {
+    bool is_d = (inst >> 22) & 1u;
+    uint32_t rm = (inst >> 16) & 0x1Fu;
+    uint32_t cond = (inst >> 12) & 0xFu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rd = inst & 0x1Fu;
+    uint64_t raw = condition_holds(s, cond) ? s.vlo[rn] : s.vlo[rm];
+    s.vlo[rd] = is_d ? raw : (raw & 0xFFFFFFFFULL);
+    s.vhi[rd] = 0;
+    return true;
+  }
+
+  // Scalar FP 1-source: FABS/FNEG/FSQRT/FCVT(S<->D).
+  if ((inst & 0xFF207C00u) == 0x1E204000u) {
+    bool is_d = (inst >> 22) & 1u;
+    uint32_t opcode = (inst >> 15) & 0x3Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rd = inst & 0x1Fu;
+    if (opcode == 1) { // FABS
+      if (is_d) { s.vlo[rd] = s.vlo[rn] & 0x7FFFFFFFFFFFFFFFULL; s.vhi[rd] = 0; }
+      else { s.vlo[rd] = (uint64_t)((uint32_t)s.vlo[rn] & 0x7FFFFFFFu); s.vhi[rd] = 0; }
+    } else if (opcode == 2) { // FNEG
+      if (is_d) { s.vlo[rd] = s.vlo[rn] ^ 0x8000000000000000ULL; s.vhi[rd] = 0; }
+      else { s.vlo[rd] = (uint64_t)((uint32_t)s.vlo[rn] ^ 0x80000000u); s.vhi[rd] = 0; }
+    } else if (opcode == 3) { // FSQRT
+      if (is_d) write_fp_d(s, rd, GPUVM_FP_SQRT(read_fp_d(s, rn)));
+      else write_fp_s(s, rd, GPUVM_FP_SQRTF(read_fp_s(s, rn)));
+    } else if (opcode == 4) { // FCVT Sd, Dn
+      if (!is_d) GV_UNDEF();
+      write_fp_s(s, rd, (float)read_fp_d(s, rn));
+    } else if (opcode == 5) { // FCVT Dd, Sn
+      if (is_d) GV_UNDEF();
+      write_fp_d(s, rd, (double)read_fp_s(s, rn));
+    } else {
+      GV_UNDEF();
+    }
+    return true;
   }
 
   GV_UNDEF();

@@ -95,6 +95,8 @@ run_case smoke
 run_case alu
 run_case mem
 run_case branch
+run_case exclusives
+run_case fp
 if [ "${SKIP_BENCH:-0}" != "1" ]; then
   run_case bench
 fi

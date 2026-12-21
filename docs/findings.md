@@ -18,8 +18,12 @@ Measured on the development host: AMD A8-6600K, 31 GB RAM, NVIDIA GeForce RTX 20
   - `--cache=vram`: guest RAM mirrored in VRAM, flushed back to canonical host RAM
     on syscall/trap boundaries.
   - `--cache=zero-copy`: guest RAM accessed directly through mapped pinned host RAM.
-- Differential tests (`tests/isa/*.S`): smoke, ALU, memory, branches, benchmark.
-  All five match QEMU stdout byte-for-byte on CPU reference and on GPU in both cache modes.
+- Differential tests (`tests/isa/*.S`): smoke, ALU, memory, branches, exclusives, FP, benchmark.
+  All seven match QEMU stdout byte-for-byte on CPU reference and on GPU in both cache modes.
+- Phase 2 additions (partial): exclusive monitors/atomics (LDXR/STXR/LDAXR/STLXR for
+  byte/half/word/double, CLREX, LDAR/STLR) and a scalar FP subset (LDR/STR S/D incl.
+  offsets/writeback, FMOV GPR<->FP, FADD/FSUB/FMUL/FDIV, FMADD/FMSUB/FNMADD/FNMSUB,
+  FNEG/FABS/FSQRT, FCMP/FCSEL, FCVT S<->D, FMAX/FMIN/FMAXNM/FMINNM, FP literals).
 
 ## Performance (bench.S: 5,000,015 guest instructions, register-heavy loop)
 
@@ -49,8 +53,10 @@ CUDA setup/teardown); the syscall loop relaunches the kernel per trapped SVC.
 
 ## Not yet implemented (next phases)
 
-- Phase 2: full A64 coverage (exclusives/atomics, FP/NEON with IEEE/FPCR semantics),
-  decoded-block cache, page-granular VRAM cache, RISU/fuzz coverage.
+- Phase 2 (remaining): full A64 coverage (NEON/vector, FP int conversions, rounding modes,
+  FPCR/FPSR, LSE atomics, system registers), decoded-block cache, page-granular VRAM
+  cache, RISU/fuzz coverage. Current scalar FP subset assumes default rounding mode;
+  NaN/denormal edge cases are not fully validated yet.
 - Phase 3: exceptions (EL0/EL1), MMU/software TLB, GIC, generic timer, PL011, PSCI.
 - Phase 4/5: virtio-blk/net/rng, DTB, Linux/Ubuntu rootfs boot, networking, hardening.
 - Persistent CUDA kernel + host-mapped control block / doorbell (current runner
