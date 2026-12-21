@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <string>
@@ -31,6 +32,7 @@ class SlirpBackend : public NetBackend {
     hostname_ = hostname ? hostname : "gpuvm";
 
     t0_ = Clock::now();
+    debug_ = std::getenv("GPUVM_DEBUG_NET") != nullptr;
 
     SlirpCb cb = {};
     cb.send_packet = &SlirpBackend::cb_send_packet;
@@ -80,10 +82,16 @@ class SlirpBackend : public NetBackend {
 
   bool ok() const { return slirp_ != nullptr; }
   const uint8_t* mac() const { return mac_; }
+  bool debug_ = false;
 
   // Guest -> host direction (called from the virtio-net TX queue).
   void send(const uint8_t* pkt, size_t len) override {
     if (!slirp_ || !pkt || len == 0) return;
+    if (debug_) {
+      std::fprintf(stderr, "net: tx len=%zu", len);
+      for (size_t i = 0; i < len && i < 14; ++i) std::fprintf(stderr, " %02x", pkt[i]);
+      std::fprintf(stderr, "\n");
+    }
     slirp_input(slirp_, pkt, (int)len);
   }
 
@@ -99,9 +107,13 @@ class SlirpBackend : public NetBackend {
     slirp_pollfds_fill(slirp_, &timeout, &SlirpBackend::cb_add_poll, this);
     if (!poll_fds_.empty()) {
       std::vector<struct pollfd> pfds(poll_fds_.size());
-      for (size_t i = 0; i < poll_fds_.size(); ++i) {
+      for (size_t i = 0; i < pfds.size(); ++i) {
         pfds[i].fd = poll_fds_[i].fd;
-        pfds[i].events = (short)poll_fds_[i].events;
+        short ev = 0;
+        if (poll_fds_[i].events & SLIRP_POLL_IN) ev |= POLLIN;
+        if (poll_fds_[i].events & SLIRP_POLL_OUT) ev |= POLLOUT;
+        if (poll_fds_[i].events & SLIRP_POLL_PRI) ev |= POLLPRI;
+        pfds[i].events = ev;
         pfds[i].revents = 0;
       }
       revents_.assign(pfds.size(), 0);
@@ -158,11 +170,18 @@ class SlirpBackend : public NetBackend {
     SlirpBackend* b = self(opaque);
     if (!b->m_ || len == 0) return (ssize_t)len;
     const uint8_t* p = static_cast<const uint8_t*>(buf);
-    if (!b->m_->net_receive(p, len)) {
+    bool delivered = b->m_->net_receive(p, len);
+    if (!delivered) {
       // Guest has no RX buffer available right now; keep the frame queued.
       if (b->pending_.size() < 256) {
         b->pending_.emplace_back(p, p + len);
       }
+    }
+    if (b->debug_) {
+      std::fprintf(stderr, "net: rx len=%zu delivered=%d queued=%zu", len,
+                   delivered ? 1 : 0, b->pending_.size());
+      for (size_t i = 0; i < len && i < 14; ++i) std::fprintf(stderr, " %02x", p[i]);
+      std::fprintf(stderr, "\n");
     }
     return (ssize_t)len;
   }

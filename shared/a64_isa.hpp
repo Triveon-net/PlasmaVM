@@ -2108,6 +2108,38 @@ GPUVM_HD bool a64_step(A64State& s) {
     return true;
   }
 
+  // FCCMP / FCCMPE (scalar FP conditional compare).
+  if ((inst & 0xFF200C00u) == 0x1E200400u) {
+    bool is_d = (inst >> 22) & 1u;
+    uint32_t rm = (inst >> 16) & 0x1Fu;
+    uint32_t cond = (inst >> 12) & 0xFu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t imm = inst & 0xFu;
+    if (!condition_holds(s, cond)) {
+      set_nzcv(s, imm);
+      return true;
+    }
+    bool unordered, equal, less;
+    if (is_d) {
+      double a = read_fp_d(s, rn), b = read_fp_d(s, rm);
+      unordered = (a != a) || (b != b);
+      equal = !unordered && (a == b);
+      less = !unordered && (a < b);
+    } else {
+      float a = read_fp_s(s, rn), b = read_fp_s(s, rm);
+      unordered = (a != a) || (b != b);
+      equal = !unordered && (a == b);
+      less = !unordered && (a < b);
+    }
+    uint32_t nzcv;
+    if (unordered) nzcv = 0x3u;
+    else if (equal) nzcv = 0x6u;
+    else if (less) nzcv = 0x8u;
+    else nzcv = 0x2u;
+    set_nzcv(s, nzcv);
+    return true;
+  }
+
   // FCSEL.
   if ((inst & 0xFF200C00u) == 0x1E200C00u) {
     bool is_d = (inst >> 22) & 1u;
@@ -2162,6 +2194,38 @@ GPUVM_HD bool a64_step(A64State& s) {
         else r = round_fp_rmode((double)v, opcode - 8);
         write_fp_s(s, rd, (float)r);
       }
+    } else {
+      GV_UNDEF();
+    }
+    return true;
+  }
+
+  // FMOV (scalar, immediate): 0 0 0 11110 ft 1 imm8 100 00000 Rd.
+  if ((inst & 0xFF201FE0u) == 0x1E201000u) {
+    uint32_t ft = (inst >> 22) & 3u;
+    uint32_t imm8 = (inst >> 13) & 0xFFu;
+    uint32_t rd = inst & 0x1Fu;
+    uint64_t sign = (uint64_t)((imm8 >> 7) & 1u);
+    uint64_t b6 = (uint64_t)((imm8 >> 6) & 1u);
+    uint64_t frac = (uint64_t)(imm8 & 0x3Fu);
+    if (ft == 0) { // single
+      uint32_t bits = (uint32_t)((sign << 31) | ((~b6 & 1u) << 30) |
+                                 ((b6 ? 0x1Fu : 0u) << 25) | (frac << 19));
+      float f;
+      __builtin_memcpy(&f, &bits, 4);
+      write_fp_s(s, rd, f);
+    } else if (ft == 1) { // double
+      uint64_t bits = (sign << 63) | ((~b6 & 1ULL) << 62) |
+                      ((b6 ? 0xFFULL : 0ULL) << 54) | (frac << 48);
+      double d;
+      __builtin_memcpy(&d, &bits, 8);
+      write_fp_d(s, rd, d);
+    } else if (ft == 3) { // half
+      uint16_t bits = (uint16_t)((sign << 15) | ((~b6 & 1u) << 14) |
+                                 ((b6 ? 0x7u : 0u) << 11) |
+                                 ((uint16_t)(imm8 & 0x3Fu) << 5));
+      s.vlo[rd] = bits;
+      s.vhi[rd] = 0;
     } else {
       GV_UNDEF();
     }
@@ -2692,6 +2756,44 @@ GPUVM_HD bool a64_step(A64State& s) {
     bool Q = ((inst >> 30) & 1u) != 0;
     uint32_t rn = (inst >> 5) & 0x1Fu;
     uint32_t rd = inst & 0x1Fu;
+    if (opcode == 0x12u || opcode == 0x14u) {
+      // Narrowing extracts: XTN/SQXTUN (0x12), SQXTN/UQXTN (0x14).
+      if (size == 3u) GV_UNDEF();
+      unsigned dbits = 8u << size;
+      unsigned sbits = dbits * 2u;
+      unsigned lanes = 128u / sbits;
+      uint64_t vals[8];
+      for (unsigned i = 0; i < lanes; ++i)
+        vals[i] = vec_get_lane(s, rn, i, sbits);
+      uint64_t out_lo = Q ? s.vlo[rd] : 0ULL;
+      uint64_t out_hi = 0ULL;
+      uint64_t dmax = ones(dbits);
+      for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t v = vals[i], r = 0;
+        if (opcode == 0x12u && !U) { // XTN
+          r = v & dmax;
+        } else if (opcode == 0x12u && U) { // SQXTUN: signed -> unsigned
+          int64_t x = (int64_t)sext(v, sbits);
+          if (x < 0) r = 0;
+          else r = ((uint64_t)x > dmax) ? dmax : (uint64_t)x;
+        } else if (opcode == 0x14u && !U) { // SQXTN: signed -> signed
+          int64_t x = (int64_t)sext(v, sbits);
+          int64_t lo = -(int64_t)(1ULL << (dbits - 1u));
+          int64_t hi = (int64_t)((1ULL << (dbits - 1u)) - 1ULL);
+          if (x < lo) x = lo;
+          if (x > hi) x = hi;
+          r = (uint64_t)x & dmax;
+        } else { // UQXTN: unsigned -> unsigned
+          r = (v > dmax) ? dmax : v;
+        }
+        unsigned off = (Q ? 64u : 0u) + i * dbits;
+        if (off < 64u) out_lo |= r << off;
+        else out_hi |= r << (off - 64u);
+      }
+      s.vlo[rd] = out_lo;
+      s.vhi[rd] = out_hi;
+      return true;
+    }
     if (opcode == 0x0u || opcode == 0x1u) { // REV64 / REV32 / REV16
       int op = (int)(opcode << 1) | (U ? 1 : 0);
       int opsz = op + (int)size;

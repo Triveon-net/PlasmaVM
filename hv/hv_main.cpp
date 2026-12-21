@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "hv_platform.hpp"
+#include <poll.h>
 
 using namespace gpuvm;
 
@@ -95,10 +96,28 @@ int main(int argc, char** argv) {
   uint64_t lastTelemetrySteps = 0;
   bool stop = false;
   bool trace = opt.trace;
+  bool stdinOpen = true;
 
   while (!stop && !m.power_off && !m.reset_requested && steps < opt.maxSteps) {
     if ((steps & 0x3FFu) == 0) {
       vm.tick_events(steps);
+      if (stdinOpen) {
+        struct pollfd pfd;
+        pfd.fd = 0;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        while (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+          uint8_t buf[64];
+          ssize_t n = ::read(0, buf, sizeof buf);
+          if (n <= 0) {
+            stdinOpen = false;
+            break;
+          }
+          for (ssize_t i = 0; i < n; ++i) vm.m.uart_inject(buf[i]);
+          if (n < (ssize_t)sizeof buf) break;
+        }
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) stdinOpen = false;
+      }
       uint64_t now = hv_now_ns();
       if (now - lastTelemetryNs >= 1000000000ULL) {
         double dt = (double)(now - lastTelemetryNs) / 1e9;

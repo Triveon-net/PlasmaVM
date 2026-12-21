@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <string>
 #include <sys/random.h>
@@ -277,21 +278,36 @@ struct Pl011 {
   uint64_t tx_bytes = 0;
   uint64_t tx_host_bytes = 0;
   std::string log;
+  std::deque<uint8_t> rx;
+
+  bool rx_irq_active() const {
+    return !rx.empty() && (cr & 0x200u) && (imsc & 0x10u);
+  }
 
   uint32_t read(uint64_t off, unsigned size) {
     (void)size;
     switch (off) {
-      case 0x00: return 0; // DR (no RX bytes)
+      case 0x00: { // DR
+        if (rx.empty()) return 0;
+        uint8_t c = rx.front();
+        rx.pop_front();
+        return c;
+      }
       case 0x04: return 0; // RSR/ECR
-      case 0x18: return 0x90; // FR: TXFE | RXFE
+      case 0x18: { // FR: TXFE | RXFE (+ RXFF)
+        uint32_t fr = 0x80u;
+        if (rx.empty()) fr |= 0x10u;
+        if (rx.size() >= 16) fr |= 0x40u;
+        return fr;
+      }
       case 0x24: return ibrd;
       case 0x28: return fbrd;
       case 0x2c: return lcr_h;
       case 0x30: return cr;
       case 0x34: return ifls;
       case 0x38: return imsc;
-      case 0x3c: return 0; // RIS
-      case 0x40: return 0; // MIS
+      case 0x3c: return rx_irq_active() ? 0x10u : 0u; // RIS
+      case 0x40: return rx_irq_active() ? 0x10u : 0u; // MIS
       default: return 0;
     }
   }
@@ -484,6 +500,15 @@ struct Machine {
   void raise_irq(uint32_t irq) { gic.set_level(irq, true); }
   void lower_irq(uint32_t irq) { gic.set_level(irq, false); }
 
+  // Host -> guest serial input (PL011 RX).
+  bool uart_inject(uint8_t c) {
+    if (uart.rx.size() >= 4096) return false;
+    uart.rx.push_back(c);
+    gic.set_level(GPUVM_UART_IRQ, uart.rx_irq_active());
+    return true;
+  }
+  void refresh_uart_irq() { gic.set_level(GPUVM_UART_IRQ, uart.rx_irq_active()); }
+
   static uint64_t ticks_from_ns(uint64_t ns) { return ns / 16ULL; }
 
   void update_timer(A64State& s, uint64_t now_ns) {
@@ -511,7 +536,9 @@ struct Machine {
     }
     if (pa >= GPUVM_GICH_BASE && pa < GPUVM_GICV_BASE + 0x20000) return true;
     if (pa >= GPUVM_UART_BASE && pa < GPUVM_UART_BASE + 0x1000) {
-      val = uart.read(pa - GPUVM_UART_BASE, size);
+      uint64_t off = pa - GPUVM_UART_BASE;
+      val = uart.read(off, size);
+      if (off == 0x00) refresh_uart_irq();
       return true;
     }
     if (pa >= GPUVM_VIRTIO_BASE &&
@@ -540,6 +567,7 @@ struct Machine {
     if (pa >= GPUVM_GICH_BASE && pa < GPUVM_GICV_BASE + 0x20000) return true;
     if (pa >= GPUVM_UART_BASE && pa < GPUVM_UART_BASE + 0x1000) {
       uart.write(pa - GPUVM_UART_BASE, size, (uint32_t)val);
+      refresh_uart_irq();
       return true;
     }
     if (pa >= GPUVM_VIRTIO_BASE &&
@@ -564,7 +592,7 @@ struct Machine {
       return f;
     }
     if (v.device_id == 1) { // net
-      return (1ULL << 5) | (1ULL << 16); // MAC | STATUS
+      return (1ULL << 5) | (1ULL << 15) | (1ULL << 16); // MAC | MRG_RXBUF | STATUS
     }
     return 0; // rng
   }
@@ -716,6 +744,12 @@ struct Machine {
     if (qidx > 1) return;
     Virtqueue& q = v.q[qidx];
     if (!q.ready || q.num == 0 || q.desc == 0 || q.avail == 0 || q.used == 0) return;
+    if (v.device_id == 1 && qidx == 0) {
+      // RX ring: buffers stay in the avail ring until net_receive() consumes
+      // them, so do not walk/advance the ring here.
+      if (net) net->kick_rx();
+      return;
+    }
     uint16_t avail_idx = ram_rd16(q.avail + 2);
     while (q.last_avail != avail_idx) {
       uint16_t ridx = (uint16_t)(q.last_avail % q.num);
@@ -888,8 +922,9 @@ struct Machine {
       uint16_t ridx = (uint16_t)(q.last_avail % q.num);
       uint32_t head = ram_rd16(q.avail + 4 + 2ULL * ridx);
       q.last_avail = (uint16_t)(q.last_avail + 1);
-      // Write 12-byte header + frame across descriptor chain.
+      // Write 12-byte virtio-net header (num_buffers = 1) + frame.
       std::vector<uint8_t> out(12 + len, 0);
+      out[10] = 1; // num_buffers = 1 (mergeable RX buffers)
       memcpy(out.data() + 12, pkt, len);
       uint32_t offset = 0;
       uint32_t idx = head;
