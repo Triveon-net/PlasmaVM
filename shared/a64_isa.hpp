@@ -47,6 +47,11 @@ struct A64State {
   // 32 x 128-bit FP/SIMD registers (scalar subset uses vlo; Q uses vhi too).
   uint64_t vlo[32];
   uint64_t vhi[32];
+  // Minimal system register state.
+  uint64_t fpcr;
+  uint32_t fpsr;
+  uint64_t tpidr_el0;
+  uint64_t tpidrro_el0;
 };
 
 GPUVM_HD void a64_init(A64State& s) {
@@ -67,6 +72,10 @@ GPUVM_HD void a64_init(A64State& s) {
     s.vlo[i] = 0;
     s.vhi[i] = 0;
   }
+  s.fpcr = 0;
+  s.fpsr = 0;
+  s.tpidr_el0 = 0;
+  s.tpidrro_el0 = 0;
 }
 
 // ---------- scalar FP helpers ----------
@@ -1424,6 +1433,66 @@ GPUVM_HD bool a64_step(A64State& s) {
       }
       return true;
     }
+  }
+
+  // MRS / MSR (subset of system registers).
+  if ((inst & 0xFFC00000u) == 0xD5000000u) {
+    bool L = ((inst >> 21) & 1u) != 0;
+    uint32_t op0 = (inst >> 19) & 3u;
+    uint32_t op1 = (inst >> 16) & 7u;
+    uint32_t crn = (inst >> 12) & 0xFu;
+    uint32_t crm = (inst >> 8) & 0xFu;
+    uint32_t op2 = (inst >> 5) & 7u;
+    uint32_t rt = inst & 0x1Fu;
+    if (op0 == 3 && op1 == 3 && crn == 13 && crm == 0 && op2 == 2) { // TPIDR_EL0
+      if (L) write_gpr(s, rt, s.tpidr_el0, false, true);
+      else s.tpidr_el0 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 13 && crm == 0 && op2 == 3) { // TPIDRRO_EL0
+      if (L) write_gpr(s, rt, s.tpidrro_el0, false, true);
+      else s.tpidrro_el0 = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 4 && crm == 2 && op2 == 0) { // NZCV
+      if (L) {
+        uint64_t v = ((uint64_t)flag_n(s) << 31) | ((uint64_t)flag_z(s) << 30) |
+                     ((uint64_t)flag_c(s) << 29) | ((uint64_t)flag_v(s) << 28);
+        write_gpr(s, rt, v, false, true);
+      } else {
+        uint64_t v = read_gpr(s, rt, false, true);
+        s.nzcv = ((uint32_t)(v >> 31) & 1u) << 3 | ((uint32_t)(v >> 30) & 1u) << 2 |
+                 ((uint32_t)(v >> 29) & 1u) << 1 | ((uint32_t)(v >> 28) & 1u);
+      }
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 4 && crm == 4 && op2 == 0) { // FPCR
+      if (L) write_gpr(s, rt, s.fpcr, false, true);
+      else s.fpcr = read_gpr(s, rt, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 4 && crm == 4 && op2 == 1) { // FPSR
+      if (L) write_gpr(s, rt, (uint64_t)s.fpsr, false, true);
+      else s.fpsr = (uint32_t)read_gpr(s, rt, false, false);
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 14 && crm == 0 && op2 == 0) { // CNTFRQ_EL0
+      if (L) write_gpr(s, rt, 62500000ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 3 && crn == 14 && crm == 0 && op2 == 2) { // CNTVCT_EL0 (placeholder)
+      if (L) write_gpr(s, rt, 0ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 0 && crm == 0 && op2 == 0) { // MIDR_EL1 (Cortex-A72 profile)
+      if (L) write_gpr(s, rt, 0x410FD083ULL, false, true);
+      return true;
+    }
+    if (op0 == 3 && op1 == 0 && crn == 0 && crm == 0 && op2 == 5) { // MPIDR_EL1
+      if (L) write_gpr(s, rt, 0x80000000ULL, false, true);
+      return true;
+    }
+    GV_UNDEF();
   }
 
   GV_UNDEF();
