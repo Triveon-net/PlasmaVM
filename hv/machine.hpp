@@ -324,6 +324,8 @@ struct NetBackend {
   virtual ~NetBackend() {}
   // Guest -> host frame (without virtio-net header).
   virtual void send(const uint8_t* pkt, size_t len) = 0;
+  // Guest posted fresh RX buffers (virtqueue notify on q0).
+  virtual void kick_rx() {}
 };
 
 struct Virtqueue {
@@ -726,6 +728,7 @@ struct Machine {
       }
       // re-read avail idx in case guest added more? keep snapshot for now
     }
+    if (v.device_id == 1 && qidx == 0 && net) net->kick_rx();
   }
 
   void handle_blk(VirtioMmio& v, Virtqueue& q, uint32_t head) {
@@ -876,7 +879,7 @@ struct Machine {
       VirtioMmio& v = vdev[s];
       if (v.device_id != 1) continue;
       Virtqueue& q = v.q[0];
-      if (!q.ready || q.num == 0) return false;
+      if (!q.ready || q.num == 0 || q.avail == 0 || q.used == 0) return false;
       uint16_t avail_idx = ram_rd16(q.avail + 2);
       if (q.last_avail == avail_idx) return false;
       uint16_t ridx = (uint16_t)(q.last_avail % q.num);

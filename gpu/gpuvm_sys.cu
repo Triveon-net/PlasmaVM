@@ -1,0 +1,206 @@
+// GPUVM system-mode runner: executes the Linux/Ubuntu guest vCPU as a CUDA
+// thread while guest RAM stays canonical in pinned host RAM (zero-copy mapped
+// over PCIe). Host-side devices (GIC/timer/UART/virtio/slirp) are serviced on
+// the CPU between GPU slices/traps, reusing hv/hv_platform.hpp.
+#include <cuda_runtime.h>
+
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "a64_isa.hpp"
+#include "hv_platform.hpp"
+
+#define CUDA_CHECK(call)                                                                  \
+  do {                                                                                    \
+    cudaError_t err__ = (call);                                                           \
+    if (err__ != cudaSuccess) {                                                           \
+      fprintf(stderr, "gpuvm-sys: CUDA error %s at %s:%d\n", cudaGetErrorString(err__),   \
+              __FILE__, __LINE__);                                                        \
+      exit(1);                                                                            \
+    }                                                                                     \
+  } while (0)
+
+__global__ void vcpu_sys_kernel(gpuvm::A64State* states, uint64_t slice,
+                                uint64_t* steps_done) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx != 0) return;
+  gpuvm::A64State s = states[idx];
+  uint64_t steps = 0;
+  while (steps < slice) {
+    bool cont = gpuvm::a64_step(s);
+    ++steps;
+    if (!cont) {
+      if (s.sys_mode && s.trap == gpuvm::TRAP_NONE) continue; // exception delivered
+      break;
+    }
+  }
+  states[idx] = s;
+  steps_done[idx] = steps;
+}
+
+static void usage(const char* p) {
+  fprintf(stderr,
+          "usage: %s --kernel <Image> [--initrd <file>] [--disk <img>] [--ram-mb N]\n"
+          "          [--bootargs \"...\"] [--dtb-out file] [--uart-log file] [--rng]\n"
+          "          [--net] [--hostfwd tcp|udp:hp:gip:gport] [--max-steps N]\n"
+          "          [--gpu-slice N] [--no-uart] [--trace]\n",
+          p);
+}
+
+int main(int argc, char** argv) {
+  gpuvm::HvVm vm;
+  gpuvm::HvOptions& opt = vm.opt;
+  uint64_t gpuSlice = 8192;
+
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    auto next = [&](std::string& dst) -> bool {
+      if (i + 1 >= argc) return false;
+      dst = argv[++i];
+      return true;
+    };
+    if (a == "--kernel") {
+      if (!next(opt.kernelPath)) { fprintf(stderr, "missing --kernel value\n"); return 2; }
+    } else if (a == "--initrd") {
+      if (!next(opt.initrdPath)) { fprintf(stderr, "missing --initrd value\n"); return 2; }
+    } else if (a == "--disk") {
+      if (!next(opt.diskPath)) { fprintf(stderr, "missing --disk value\n"); return 2; }
+    } else if (a == "--bootargs") {
+      if (!next(opt.bootargs)) { fprintf(stderr, "missing --bootargs value\n"); return 2; }
+      opt.bootargsSet = true;
+    } else if (a == "--dtb-out") {
+      if (!next(opt.dtbOut)) { fprintf(stderr, "missing --dtb-out value\n"); return 2; }
+    } else if (a == "--uart-log") {
+      if (!next(opt.uartLogPath)) { fprintf(stderr, "missing --uart-log value\n"); return 2; }
+    } else if (a == "--ram-mb") {
+      std::string v;
+      if (!next(v) || !gpuvm::hv_parse_u64(v.c_str(), opt.ramSize)) {
+        fprintf(stderr, "bad --ram-mb\n"); return 2;
+      }
+      opt.ramSize *= 1024 * 1024;
+    } else if (a == "--max-steps") {
+      std::string v;
+      if (!next(v) || !gpuvm::hv_parse_u64(v.c_str(), opt.maxSteps)) {
+        fprintf(stderr, "bad --max-steps\n"); return 2;
+      }
+    } else if (a == "--gpu-slice") {
+      std::string v;
+      if (!next(v) || !gpuvm::hv_parse_u64(v.c_str(), gpuSlice) || gpuSlice == 0) {
+        fprintf(stderr, "bad --gpu-slice\n"); return 2;
+      }
+    } else if (a == "--trace") {
+      opt.trace = true;
+    } else if (a == "--no-uart") {
+      opt.quietUart = true;
+    } else if (a == "--rng") {
+      opt.wantRng = true;
+    } else if (a == "--net") {
+      opt.wantNet = true;
+    } else if (a == "--hostfwd") {
+      std::string v;
+      if (!next(v)) { fprintf(stderr, "missing --hostfwd value\n"); return 2; }
+      opt.hostfwds.push_back(v);
+    } else if (a == "--help" || a == "-h") {
+      usage(argv[0]);
+      return 0;
+    } else {
+      fprintf(stderr, "gpuvm-sys: unknown argument %s\n", a.c_str());
+      return 2;
+    }
+  }
+  if (opt.kernelPath.empty()) {
+    fprintf(stderr, "gpuvm-sys: --kernel required\n");
+    return 2;
+  }
+  if (opt.ramSize < 64ULL * 1024 * 1024) {
+    fprintf(stderr, "gpuvm-sys: --ram-mb too small\n");
+    return 2;
+  }
+
+  // Canonical guest RAM: pinned, device-mapped host RAM (zero-copy / UVA).
+  uint8_t* hostRam = nullptr;
+  CUDA_CHECK(cudaHostAlloc((void**)&hostRam, (size_t)opt.ramSize, cudaHostAllocMapped));
+  uint8_t* devRam = nullptr;
+  CUDA_CHECK(cudaHostGetDevicePointer((void**)&devRam, hostRam, 0));
+
+  vm.externalRam = hostRam;
+  int rc = vm.init();
+  if (rc != 0) {
+    cudaFreeHost(hostRam);
+    return rc;
+  }
+
+  gpuvm::A64State* deviceState = nullptr;
+  uint64_t* deviceSteps = nullptr;
+  CUDA_CHECK(cudaMalloc((void**)&deviceState, sizeof(gpuvm::A64State)));
+  CUDA_CHECK(cudaMalloc((void**)&deviceSteps, sizeof(uint64_t)));
+
+  uint64_t totalSteps = 0;
+  bool stop = false;
+  double kernelMs = 0.0;
+  auto wallStart = std::chrono::steady_clock::now();
+  vm.tick_events(0);
+
+  while (!stop && !vm.m.power_off && !vm.m.reset_requested && totalSteps < opt.maxSteps) {
+    uint64_t budget = opt.maxSteps - totalSteps;
+    if (budget > gpuSlice) budget = gpuSlice;
+
+    gpuvm::A64State devCopy = vm.s;
+    devCopy.ram = devRam;
+    CUDA_CHECK(cudaMemcpy(deviceState, &devCopy, sizeof(gpuvm::A64State),
+                          cudaMemcpyHostToDevice));
+
+    cudaEvent_t evStart, evStop;
+    CUDA_CHECK(cudaEventCreate(&evStart));
+    CUDA_CHECK(cudaEventCreate(&evStop));
+    CUDA_CHECK(cudaEventRecord(evStart));
+    vcpu_sys_kernel<<<1, 1>>>(deviceState, budget, deviceSteps);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventRecord(evStop));
+    CUDA_CHECK(cudaEventSynchronize(evStop));
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, evStart, evStop));
+    kernelMs += ms;
+    CUDA_CHECK(cudaEventDestroy(evStart));
+    CUDA_CHECK(cudaEventDestroy(evStop));
+
+    uint64_t ran = 0;
+    CUDA_CHECK(cudaMemcpy(&ran, deviceSteps, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&vm.s, deviceState, sizeof(gpuvm::A64State),
+                          cudaMemcpyDeviceToHost));
+    vm.s.ram = hostRam;
+    totalSteps += ran;
+    if (ran == 0) break;
+
+    if (vm.s.trap == gpuvm::TRAP_NONE) {
+      // Slice budget exhausted without a trap: service timers/devices/IRQ.
+      vm.tick_events(0);
+      continue;
+    }
+    // Host trap (MMIO / WFI / PSCI / fault). handle_trap() retires it and
+    // calls tick_events(), so IRQ lines are up to date for the next slice.
+    if (!vm.handle_trap()) stop = true;
+  }
+
+  auto wallEnd = std::chrono::steady_clock::now();
+  double wallMs = std::chrono::duration<double, std::milli>(wallEnd - wallStart).count();
+  double mips = kernelMs > 0 ? ((double)totalSteps / (kernelMs / 1000.0)) / 1e6 : 0.0;
+  fprintf(stderr,
+          "gpuvm-sys: backend=cuda-zero-copy steps=%llu kernel_ms=%.3f wall_ms=%.3f "
+          "kernel_mips=%.2f slice=%llu\n",
+          (unsigned long long)totalSteps, kernelMs, wallMs, mips,
+          (unsigned long long)gpuSlice);
+  vm.finish_stats("gpuvm-sys", totalSteps, kernelMs, wallMs, mips);
+  vm.cleanup();
+
+  cudaFree(deviceSteps);
+  cudaFree(deviceState);
+  cudaFreeHost(hostRam);
+  if (totalSteps >= opt.maxSteps && !vm.m.power_off) return 124;
+  return vm.m.exit_code;
+}

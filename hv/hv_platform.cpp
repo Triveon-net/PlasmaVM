@@ -1,0 +1,252 @@
+// Implementation of the shared host-side VM platform (see hv_platform.hpp).
+#include "hv_platform.hpp"
+#ifdef GPUVM_HAVE_SLIRP
+#include "net_slirp.hpp"
+#endif
+
+namespace gpuvm {
+
+int HvVm::init() {
+  if (!hv_read_file(opt.kernelPath, kernel)) {
+    fprintf(stderr, "hv: cannot read kernel %s\n", opt.kernelPath.c_str());
+    return 2;
+  }
+  if (kernel.size() < 64 || memcmp(kernel.data() + 56, "ARM\x64", 4) != 0) {
+    fprintf(stderr, "hv: kernel is not a raw AArch64 Image (missing ARM\\x64 magic)\n");
+    return 2;
+  }
+  uint64_t textOffset = gpuvm_rd64(kernel.data() + 8);
+  if (textOffset == 0) textOffset = 0x80000;
+  if (textOffset > opt.ramSize || kernel.size() > opt.ramSize - textOffset) {
+    fprintf(stderr, "hv: kernel does not fit in RAM\n");
+    return 2;
+  }
+  if (!opt.initrdPath.empty() && !hv_read_file(opt.initrdPath, initrd)) {
+    fprintf(stderr, "hv: cannot read initrd %s\n", opt.initrdPath.c_str());
+    return 2;
+  }
+  if (externalRam) {
+    ramPtr = externalRam;
+    memset(ramPtr, 0, (size_t)opt.ramSize);
+  } else {
+    ram.assign((size_t)opt.ramSize, 0);
+    ramPtr = ram.data();
+  }
+  uint64_t kernelEntry = GPUVM_RAM_BASE + textOffset;
+  memcpy(ramPtr + textOffset, kernel.data(), kernel.size());
+
+  uint64_t dtbAddr = GPUVM_RAM_BASE;
+  uint64_t initrdAddr = 0, initrdEnd = 0;
+  if (!initrd.empty()) {
+    if (initrd.size() + 0x100000 > opt.ramSize) {
+      fprintf(stderr, "hv: initrd too large\n");
+      return 2;
+    }
+    initrdEnd = (GPUVM_RAM_BASE + opt.ramSize) & ~0xFFFULL;
+    initrdAddr = (initrdEnd - initrd.size()) & ~0xFFFULL;
+    memcpy(ramPtr + (initrdAddr - GPUVM_RAM_BASE), initrd.data(), initrd.size());
+  }
+
+  m.ram = ramPtr;
+  m.ram_base = GPUVM_RAM_BASE;
+  m.ram_size = opt.ramSize;
+  m.uart.output = !opt.quietUart;
+
+  if (!opt.diskPath.empty()) {
+    if (!m.add_virtio_blk(opt.diskPath, false)) {
+      fprintf(stderr, "hv: cannot open disk %s: %s\n", opt.diskPath.c_str(), strerror(errno));
+      return 2;
+    }
+  }
+  if (opt.wantRng) m.add_virtio_rng();
+#ifdef GPUVM_HAVE_SLIRP
+  if (opt.wantNet) {
+    slirp = new SlirpBackend(&m, "gpuvm");
+    if (!slirp->ok()) {
+      fprintf(stderr, "hv: libslirp initialization failed\n");
+      return 2;
+    }
+    m.add_virtio_net(slirp->mac());
+    for (const auto& hf : opt.hostfwds) {
+      // tcp|udp:hostport:guestip:guestport
+      std::string proto, hp, ga, gp;
+      size_t p1 = hf.find(':');
+      size_t p2 = p1 == std::string::npos ? std::string::npos : hf.find(':', p1 + 1);
+      size_t p3 = p2 == std::string::npos ? std::string::npos : hf.find(':', p2 + 1);
+      if (p1 == std::string::npos || p2 == std::string::npos || p3 == std::string::npos) {
+        fprintf(stderr, "hv: bad --hostfwd %s\n", hf.c_str());
+        return 2;
+      }
+      proto = hf.substr(0, p1);
+      hp = hf.substr(p1 + 1, p2 - p1 - 1);
+      ga = hf.substr(p2 + 1, p3 - p2 - 1);
+      gp = hf.substr(p3 + 1);
+      bool ok = slirp->add_hostfwd(proto == "udp", "0.0.0.0", atoi(hp.c_str()),
+                                   ga.c_str(), atoi(gp.c_str()));
+      if (!ok) fprintf(stderr, "hv: hostfwd failed %s\n", hf.c_str());
+    }
+  }
+#else
+  if (opt.wantNet) {
+    fprintf(stderr, "hv: --net requires building with -DGPUVM_HAVE_SLIRP and libslirp\n");
+    return 2;
+  }
+#endif
+
+  if (!opt.bootargsSet) {
+    opt.bootargs = "console=ttyAMA0,115200 earlycon=pl011,0x09000000 loglevel=7 panic=-1";
+    if (!opt.diskPath.empty()) opt.bootargs += " root=/dev/vda rw rootwait";
+  }
+
+  std::vector<uint8_t> dtb = build_dtb(m, opt.ramSize, dtbAddr, initrdAddr, initrdEnd, opt.bootargs);
+  if (dtb.size() > 0x70000) {
+    fprintf(stderr, "hv: DTB too large (%zu)\n", dtb.size());
+    return 2;
+  }
+  memcpy(ramPtr + (dtbAddr - GPUVM_RAM_BASE), dtb.data(), dtb.size());
+  if (!opt.dtbOut.empty()) {
+    std::ofstream f(opt.dtbOut, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(dtb.data()), (std::streamsize)dtb.size());
+  }
+
+  if (initrd.empty()) {
+    fprintf(stderr,
+            "hv: kernel=0x%llx (%zu bytes) initrd=none dtb=0x%llx ram=%lluMB bootargs=\"%s\"\n",
+            (unsigned long long)kernelEntry, kernel.size(), (unsigned long long)dtbAddr,
+            (unsigned long long)(opt.ramSize >> 20), opt.bootargs.c_str());
+  } else {
+    fprintf(stderr,
+            "hv: kernel=0x%llx (%zu bytes) initrd=0x%llx..0x%llx dtb=0x%llx ram=%lluMB "
+            "bootargs=\"%s\"\n",
+            (unsigned long long)kernelEntry, kernel.size(), (unsigned long long)initrdAddr,
+            (unsigned long long)initrdEnd, (unsigned long long)dtbAddr,
+            (unsigned long long)(opt.ramSize >> 20), opt.bootargs.c_str());
+  }
+  for (uint32_t i = 0; i < m.vdev_count; ++i) {
+    fprintf(stderr, "hv: virtio slot %u device=%u irq=%u%s%s\n", i, m.vdev[i].device_id,
+            m.vdev[i].irq, m.vdev[i].disk_fd >= 0 ? " disk=" : "",
+            m.vdev[i].disk_fd >= 0 ? m.vdev[i].disk_path.c_str() : "");
+  }
+
+  a64_init(s);
+  s.sys_mode = 1;
+  s.el = 1;
+  s.sp_sel = 1;
+  s.daif = 0xFu;
+  s.ram = ramPtr;
+  s.ram_base = GPUVM_RAM_BASE;
+  s.ram_size = opt.ramSize;
+  s.pc = kernelEntry;
+  s.x[0] = dtbAddr;
+  s.sp_el1 = (GPUVM_RAM_BASE + opt.ramSize - 0x1000ULL) & ~0xFULL;
+  s.cntfrq_el0 = GPUVM_CNTFRQ;
+  t0 = hv_now_ns();
+  m.update_timer(s, 0);
+  m.sync_irq(s);
+  return 0;
+}
+
+// Periodic host-side servicing: timers, slirp sockets, GIC -> vCPU IRQ line.
+
+void HvVm::tick_events(uint64_t step_phase) {
+  uint64_t ns = hv_now_ns() - t0;
+  m.update_timer(s, ns);
+#ifdef GPUVM_HAVE_SLIRP
+  if (slirp && (step_phase & 0xFFFu) == 0) slirp->tick();
+#else
+  (void)step_phase;
+#endif
+  m.sync_irq(s);
+}
+
+// Handles a trap reported by the vCPU step loop. Returns false when the VM
+// should stop (shutdown request or fatal host trap).
+
+bool HvVm::handle_trap() {
+  if (s.trap == TRAP_NONE) return true;
+  if (s.trap == TRAP_MMIO) {
+    if (s.mmio_write) {
+      if (!m.mmio_write(s.mmio_pa, s.mmio_size, s.mmio_val) && !m.quiet) {
+        fprintf(stderr, "hv: unhandled MMIO write pa=0x%llx size=%u val=0x%llx pc=0x%llx\n",
+                (unsigned long long)s.mmio_pa, s.mmio_size,
+                (unsigned long long)s.mmio_val, (unsigned long long)s.insn_pc);
+      }
+    } else {
+      uint64_t val = 0;
+      if (!m.mmio_read(s.mmio_pa, s.mmio_size, val) && !m.quiet) {
+        fprintf(stderr, "hv: unhandled MMIO read pa=0x%llx size=%u pc=0x%llx\n",
+                (unsigned long long)s.mmio_pa, s.mmio_size,
+                (unsigned long long)s.insn_pc);
+      }
+      s.mmio_rdata = val;
+    }
+    s.mmio_done = 1;
+    s.trap = TRAP_NONE;
+    tick_events(0x1000u); // force a slirp tick too
+    return true;
+  }
+  if (s.trap == TRAP_WFI) {
+    if (wfiCount < 4 && verbose_trap_log) {
+      uint64_t ns = hv_now_ns() - t0;
+      fprintf(stderr,
+              "hv: WFI pc=0x%llx el=%u daif=0x%x irq_line=%u gic_pend=%d ctl=%u "
+              "cval=%llu ctl_p=%u cval_v=%llu now_ns=%llu exc=%llu undef=%llu uart=%zu\n",
+              (unsigned long long)s.pc, s.el, s.daif, s.irq_line,
+              m.gic.has_pending() ? 1 : 0, s.cntp_ctl_el0,
+              (unsigned long long)s.cntp_cval_el0, s.cntv_ctl_el0,
+              (unsigned long long)s.cntv_cval_el0, (unsigned long long)ns,
+              (unsigned long long)s.exc_count, (unsigned long long)s.undef_count,
+              m.uart.log.size());
+    }
+    ++wfiCount;
+    s.trap = TRAP_NONE;
+    s.pc += 4; // retire WFI (wakeup is modeled at instruction boundaries)
+    tick_events(0x1000u);
+    if (!s.irq_line) {
+      usleep(200);
+    }
+    return true;
+  }
+  if (s.trap == TRAP_HVC || s.trap == TRAP_SMC) {
+    handle_psci(s, m);
+    s.trap = TRAP_NONE;
+    tick_events(0x1000u);
+    return true;
+  }
+  fprintf(stderr, "hv: host trap=%u pc=0x%llx fault=0x%llx imm=0x%x\n", s.trap,
+          (unsigned long long)s.pc, (unsigned long long)s.fault_addr, s.trap_imm);
+  m.exit_code = 3;
+  return false;
+}
+
+// Writes UART log and prints the final stats line.
+void HvVm::finish_stats(const char* label, uint64_t steps, double vcpu_ms, double wall_ms,
+                    double mips) {
+  if (!opt.uartLogPath.empty()) {
+    std::ofstream f(opt.uartLogPath, std::ios::binary);
+    f.write(m.uart.log.data(), (std::streamsize)m.uart.log.size());
+  }
+  fprintf(stderr,
+          "\n%s: steps=%llu time_ms=%.2f mips=%.2f el=%u pc=0x%llx power_off=%d reset=%d "
+          "undef=%llu last_undef=0x%08x@0x%llx sysreg_unknown=%llu last=0x%08x@0x%llx "
+          "exc=%llu last_esr=0x%08x@elr=0x%llx far=0x%llx wfi=%llu uart_bytes=%zu\n",
+          label, (unsigned long long)steps, vcpu_ms, mips, s.el,
+          (unsigned long long)s.pc, m.power_off ? 1 : 0, m.reset_requested ? 1 : 0,
+          (unsigned long long)s.undef_count, s.undef_inst,
+          (unsigned long long)s.undef_pc, (unsigned long long)s.sysreg_unknown_count,
+          s.sysreg_unknown_last, (unsigned long long)s.sysreg_unknown_pc,
+          (unsigned long long)s.exc_count, s.exc_last_esr,
+          (unsigned long long)s.exc_last_elr, (unsigned long long)s.exc_last_far,
+          (unsigned long long)wfiCount, m.uart.log.size());
+  (void)wall_ms;
+}
+
+void HvVm::cleanup() {
+  m.close_devices();
+#ifdef GPUVM_HAVE_SLIRP
+  delete slirp;
+  slirp = nullptr;
+#endif
+}
+
+}  // namespace gpuvm

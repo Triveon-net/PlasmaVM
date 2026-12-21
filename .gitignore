@@ -27,3 +27,5 @@ gpu/gpuvm-gpu
 
 hv/hv
 hv/*.o
+
+gpu/gpuvm-sys
