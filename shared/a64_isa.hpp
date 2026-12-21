@@ -1433,6 +1433,81 @@ GPUVM_HD bool a64_step(A64State& s) {
       }
       return true;
     }
+    if (opcode == 0x12u || opcode == 0x13u) { // MLA / MUL (vector)
+      uint32_t size = (inst >> 22) & 3u;
+      if (size > 2) GV_UNDEF();
+      unsigned bits = 8u << size;
+      unsigned lanes = 128u / bits;
+      uint64_t mask = ones(bits);
+      for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t a = vec_get_lane(s, rn, i, bits);
+        uint64_t b = vec_get_lane(s, rm, i, bits);
+        uint64_t acc = (opcode == 0x12u) ? vec_get_lane(s, rd, i, bits) : 0ULL;
+        uint64_t r = (acc + a * b) & mask;
+        vec_set_lane(s, rd, i, bits, r);
+      }
+      return true;
+    }
+    if (opcode == 0x06u) { // CMGT (signed) / CMHI (unsigned)
+      uint32_t size = (inst >> 22) & 3u;
+      unsigned bits = 8u << size;
+      unsigned lanes = 128u / bits;
+      uint64_t mask = ones(bits);
+      for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t a = vec_get_lane(s, rn, i, bits);
+        uint64_t b = vec_get_lane(s, rm, i, bits);
+        bool cmp;
+        if (U) cmp = a > b;
+        else cmp = (int64_t)sext(a, bits) > (int64_t)sext(b, bits);
+        vec_set_lane(s, rd, i, bits, cmp ? mask : 0ULL);
+      }
+      return true;
+    }
+  }
+
+  // DUP (general): duplicate a GPR lane into all lanes of Vd.
+  if (((inst >> 24) & 0x1Fu) == 0x0Eu && (((inst >> 30) & 1u) != 0u) &&
+      (((inst >> 29) & 1u) == 0u) && (((inst >> 21) & 1u) == 0u) &&
+      (((inst >> 10) & 0x3Fu) == 0x03u)) {
+    uint32_t imm5 = (inst >> 16) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rd = inst & 0x1Fu;
+    unsigned size = 32;
+    for (unsigned k = 0; k < 4; ++k) {
+      if (imm5 == (1u << k)) size = k;
+    }
+    if (size > 3) GV_UNDEF();
+    unsigned bits = 8u << size;
+    unsigned lanes = 128u / bits;
+    uint64_t mask = ones(bits);
+    uint64_t v = read_gpr(s, rn, false, size == 3) & mask;
+    for (unsigned i = 0; i < lanes; ++i) vec_set_lane(s, rd, i, bits, v);
+    return true;
+  }
+
+  // UMOV / INS (vector element <-> GPR).
+  if (((inst >> 24) & 0x1Fu) == 0x0Eu && (((inst >> 29) & 1u) == 0u) &&
+      (((inst >> 21) & 1u) == 0u) &&
+      (((inst >> 10) & 0x3Fu) == 0x0Fu || ((inst >> 10) & 0x3Fu) == 0x07u)) {
+    bool is_umov = (((inst >> 10) & 0x3Fu) == 0x0Fu);
+    uint32_t imm5 = (inst >> 16) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rd = inst & 0x1Fu;
+    if (imm5 == 0) GV_UNDEF();
+    unsigned size = 0;
+    while (((imm5 >> size) & 1u) == 0u && size < 4) ++size;
+    if (size > 3) GV_UNDEF();
+    unsigned bits = 8u << size;
+    unsigned lane = imm5 >> (size + 1);
+    if (lane >= 128u / bits) GV_UNDEF();
+    if (is_umov) {
+      uint64_t v = vec_get_lane(s, rn, lane, bits);
+      write_gpr(s, rd, v, false, size == 3);
+    } else {
+      uint64_t v = read_gpr(s, rn, false, size == 3);
+      vec_set_lane(s, rd, lane, bits, v);
+    }
+    return true;
   }
 
   // MRS / MSR (subset of system registers).
