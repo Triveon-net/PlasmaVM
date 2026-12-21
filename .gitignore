@@ -24,3 +24,6 @@ gpu/build/
 .tools/
 ref/a64ref
 gpu/gpuvm-gpu
+
+hv/hv
+hv/*.o

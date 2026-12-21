@@ -100,6 +100,7 @@ run_case fp
 run_case fpconv
 run_case neon
 run_case neon2
+run_case neon3
 run_case sysreg
 if [ "${SKIP_BENCH:-0}" != "1" ]; then
   run_case bench

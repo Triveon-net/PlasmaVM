@@ -109,6 +109,13 @@ struct A64State {
   uint64_t exc_last_elr;
   uint64_t exc_last_far;
   uint64_t exc_last_vec;
+  // Direct-mapped software TLB (keyed by 4 KiB VA page; flushed on TLBI and
+  // on TTBR/TCR/SCTLR updates). Flags: bit0 valid, bit1 AP[1] (EL0 access),
+  // bit2 AP[2] (read-only), bit3 UXN, bit4 PXN, bit5 DBM, bits6-7 level.
+  static constexpr unsigned TLB_SIZE = 256;
+  uint64_t tlb_va[TLB_SIZE];
+  uint64_t tlb_pa[TLB_SIZE];
+  uint32_t tlb_flags[TLB_SIZE];
 };
 
 GPUVM_HD void a64_init(A64State& s) {
@@ -179,6 +186,11 @@ GPUVM_HD void a64_init(A64State& s) {
   s.exc_last_elr = 0;
   s.exc_last_far = 0;
   s.exc_last_vec = 0;
+  for (unsigned i = 0; i < A64State::TLB_SIZE; ++i) {
+    s.tlb_va[i] = 0;
+    s.tlb_pa[i] = 0;
+    s.tlb_flags[i] = 0;
+  }
 }
 
 // ---------- scalar FP helpers ----------
@@ -325,6 +337,15 @@ GPUVM_HD uint32_t clz32(uint32_t v) {
 #endif
 }
 
+GPUVM_HD uint32_t ctz32_g(uint32_t v) {
+  if (v == 0) return 32u;
+#if defined(__CUDA_ARCH__)
+  return (uint32_t)(__ffs((int)v) - 1);
+#else
+  return (uint32_t)__builtin_ctz(v);
+#endif
+}
+
 GPUVM_HD uint32_t clz_width(uint64_t v, bool is64) {
   if (is64) return clz64(v);
   return clz32((uint32_t)v);
@@ -451,6 +472,10 @@ GPUVM_HD void a64_deliver(A64State& s, uint32_t vec_type, uint32_t esr, uint64_t
   s.pc = (s.vbar_el1 & ~0x7FFULL) + off + vec_type;
 }
 
+GPUVM_HD void a64_tlb_flush(A64State& s) {
+  for (unsigned i = 0; i < A64State::TLB_SIZE; ++i) s.tlb_flags[i] = 0;
+}
+
 GPUVM_HD uint32_t sas_code(unsigned size) {
   if (size >= 8) return 3u;
   if (size >= 4) return 2u;
@@ -501,6 +526,41 @@ GPUVM_HD bool a64_translate(A64State& s, uint64_t va, bool write, bool fetch,
     dfsc = 0x04u;
     return false;
   }
+  // Software-TLB fast path.
+  uint64_t va_page = va & ~0xFFFULL;
+  unsigned tlb_idx = (unsigned)((va >> 12) & (A64State::TLB_SIZE - 1));
+  uint32_t tf = s.tlb_flags[tlb_idx];
+  if ((tf & 1u) && s.tlb_va[tlb_idx] == va_page) {
+    bool ap1 = ((tf >> 1) & 1u) != 0;
+    bool ap2 = ((tf >> 2) & 1u) != 0;
+    bool uxn = ((tf >> 3) & 1u) != 0;
+    bool pxn = ((tf >> 4) & 1u) != 0;
+    bool dbm = ((tf >> 5) & 1u) != 0;
+    uint32_t level = (tf >> 6) & 3u;
+    if (fetch) {
+      if (s.el == 0) {
+        if (uxn || !ap1) { dfsc = 0x0Cu | level; return false; }
+      } else if (pxn) {
+        dfsc = 0x0Cu | level;
+        return false;
+      }
+      if (((s.sctlr_el1 >> 19) & 1ULL) && !ap2) {
+        dfsc = 0x0Cu | level;
+        return false;
+      }
+    } else if (s.el == 0) {
+      if (!ap1) { dfsc = 0x0Cu | level; return false; }
+      if (write && ap2) { dfsc = 0x0Cu | level; return false; }
+    } else if (write && ap2) {
+      if (!(dbm && ((s.sctlr_el1 >> 21) & 1ULL))) {
+        dfsc = 0x0Cu | level;
+        return false;
+      }
+    }
+    pa = s.tlb_pa[tlb_idx] | (va & 0xFFFULL);
+    return true;
+  }
+
   uint64_t ttbr = upper ? s.ttbr1_el1 : s.ttbr0_el1;
   uint64_t table = ttbr & 0x0000FFFFFFFFF000ULL;
   unsigned start_level = 0;
@@ -571,6 +631,11 @@ GPUVM_HD bool a64_translate(A64State& s, uint64_t va, bool write, bool fetch,
     }
     uint64_t block_mask = ~((1ULL << shift) - 1ULL) & 0x0000FFFFFFFFFFFFULL;
     pa = (desc & block_mask) | (va & ((1ULL << shift) - 1ULL));
+    s.tlb_va[tlb_idx] = va_page;
+    s.tlb_pa[tlb_idx] = pa & ~0xFFFULL;
+    s.tlb_flags[tlb_idx] = 1u | (ap1 ? 2u : 0u) | (ap2 ? 4u : 0u) |
+                           (uxn ? 8u : 0u) | (pxn ? 16u : 0u) |
+                           (dbm ? 32u : 0u) | (level << 6);
     return true;
   }
   dfsc = 0x04u;
@@ -1012,9 +1077,22 @@ GPUVM_HD bool a64_step(A64State& s) {
   if ((inst & 0xFFFFF01Fu) == 0xD503201Fu) return true;
   if ((inst & 0xFFFFF000u) == 0xD5033000u) return true;
 
-  // SYS (cache/TLB maintenance): no-ops because the emulator has no caches/TLB.
+  // SYS (cache/TLB maintenance): cache maintenance is a no-op; TLBI flushes
+  // the software TLB.
   if ((inst & 0xFFF80000u) == 0xD5080000u) {
-    if (s.sys_mode) return true;
+    if (s.sys_mode) {
+      uint32_t crn = (inst >> 12) & 0xFu;
+      if (crn == 8u) {
+        uint32_t crm = (inst >> 8) & 0xFu;
+        uint32_t op2 = (inst >> 5) & 7u;
+        // Flush for the common TLBI forms (all-except-vmalle1is optimization
+        // is not needed for correctness of a single vCPU).
+        (void)crm;
+        (void)op2;
+        a64_tlb_flush(s);
+      }
+      return true;
+    }
     GV_UNDEF();
   }
 
@@ -1572,8 +1650,8 @@ GPUVM_HD bool a64_step(A64State& s) {
     return true;
   }
 
-  // SIMD&FP load/store register pair (S/D/Q): bits 29-26 = 1011.
-  if ((inst & 0x3C000000u) == 0x2C000000u) {
+  // SIMD&FP load/store register pair (S/D/Q): bits 29-25 = 10110.
+  if ((inst & 0x3E000000u) == 0x2C000000u) {
     uint32_t opc = (inst >> 30) & 3u;
     if (opc == 3u) GV_UNDEF();
     unsigned elemsize = 4u << opc; // 0=S(4), 1=D(8), 2=Q(16)
@@ -2102,117 +2180,878 @@ GPUVM_HD bool a64_step(A64State& s) {
     return true;
   }
 
-  // Advanced SIMD three same: vector add/sub and logical operations.
-  if (((inst >> 24) & 0x1Fu) == 0x0Eu && (((inst >> 30) & 1u) != 0u) &&
-      (((inst >> 21) & 1u) != 0u) && (((inst >> 10) & 1u) != 0u)) {
+  // Advanced SIMD three same (integer): 0 Q U 01110 size 1 Rm opcode 1 Rn Rd.
+  if ((inst & 0x9F200400u) == 0x0E200400u) {
+    bool Q = ((inst >> 30) & 1u) != 0;
     bool U = ((inst >> 29) & 1u) != 0;
+    uint32_t size = (inst >> 22) & 3u;
     uint32_t opcode = (inst >> 11) & 0x1Fu;
     uint32_t rm = (inst >> 16) & 0x1Fu;
     uint32_t rn = (inst >> 5) & 0x1Fu;
     uint32_t rd = inst & 0x1Fu;
-    if (opcode == 0x10u) { // ADD / SUB (vector)
-      uint32_t size = (inst >> 22) & 3u;
-      unsigned bits = 8u << size;
-      unsigned lanes = 128u / bits;
-      uint64_t mask = ones(bits);
-      for (unsigned i = 0; i < lanes; ++i) {
-        uint64_t a = vec_get_lane(s, rn, i, bits);
-        uint64_t b = vec_get_lane(s, rm, i, bits);
-        uint64_t r = U ? ((a - b) & mask) : ((a + b) & mask);
-        vec_set_lane(s, rd, i, bits, r);
-      }
-      return true;
-    }
-    if (opcode == 0x03u) { // AND / ORR / EOR / BIC
-      bool b23 = ((inst >> 23) & 1u) != 0;
-      if (U && b23) {
-        s.vlo[rd] = s.vlo[rn] & ~s.vlo[rm];
-        s.vhi[rd] = s.vhi[rn] & ~s.vhi[rm];
-      } else if (U) {
-        s.vlo[rd] = s.vlo[rn] ^ s.vlo[rm];
-        s.vhi[rd] = s.vhi[rn] ^ s.vhi[rm];
-      } else if (b23) {
-        s.vlo[rd] = s.vlo[rn] | s.vlo[rm];
-        s.vhi[rd] = s.vhi[rn] | s.vhi[rm];
-      } else {
-        s.vlo[rd] = s.vlo[rn] & s.vlo[rm];
-        s.vhi[rd] = s.vhi[rn] & s.vhi[rm];
-      }
-      return true;
-    }
-    if (opcode == 0x12u || opcode == 0x13u) { // MLA / MUL (vector)
-      uint32_t size = (inst >> 22) & 3u;
-      if (size > 2) GV_UNDEF();
-      unsigned bits = 8u << size;
-      unsigned lanes = 128u / bits;
-      uint64_t mask = ones(bits);
-      for (unsigned i = 0; i < lanes; ++i) {
-        uint64_t a = vec_get_lane(s, rn, i, bits);
-        uint64_t b = vec_get_lane(s, rm, i, bits);
-        uint64_t acc = (opcode == 0x12u) ? vec_get_lane(s, rd, i, bits) : 0ULL;
-        uint64_t r = (acc + a * b) & mask;
-        vec_set_lane(s, rd, i, bits, r);
-      }
-      return true;
-    }
-    if (opcode == 0x06u) { // CMGT (signed) / CMHI (unsigned)
-      uint32_t size = (inst >> 22) & 3u;
-      unsigned bits = 8u << size;
-      unsigned lanes = 128u / bits;
-      uint64_t mask = ones(bits);
-      for (unsigned i = 0; i < lanes; ++i) {
-        uint64_t a = vec_get_lane(s, rn, i, bits);
-        uint64_t b = vec_get_lane(s, rm, i, bits);
-        bool cmp;
-        if (U) cmp = a > b;
-        else cmp = (int64_t)sext(a, bits) > (int64_t)sext(b, bits);
-        vec_set_lane(s, rd, i, bits, cmp ? mask : 0ULL);
-      }
-      return true;
-    }
-  }
 
-  // DUP (general): duplicate a GPR lane into all lanes of Vd.
-  if (((inst >> 24) & 0x1Fu) == 0x0Eu && (((inst >> 30) & 1u) != 0u) &&
-      (((inst >> 29) & 1u) == 0u) && (((inst >> 21) & 1u) == 0u) &&
-      (((inst >> 10) & 0x3Fu) == 0x03u)) {
-    uint32_t imm5 = (inst >> 16) & 0x1Fu;
-    uint32_t rn = (inst >> 5) & 0x1Fu;
-    uint32_t rd = inst & 0x1Fu;
-    unsigned size = 32;
-    for (unsigned k = 0; k < 4; ++k) {
-      if (imm5 == (1u << k)) size = k;
+    if (opcode == 0x03u) { // AND/BIC/ORR/ORN/EOR/BSL/BIT/BIF
+      unsigned sel = size + (U ? 4u : 0u);
+      uint64_t a = s.vlo[rn], b = s.vlo[rm], d = s.vlo[rd];
+      uint64_t ah = s.vhi[rn], bh = s.vhi[rm], dh = s.vhi[rd];
+      uint64_t rlo = 0, rhi = 0;
+      switch (sel) {
+        case 0: rlo = a & b; rhi = ah & bh; break;
+        case 1: rlo = a & ~b; rhi = ah & ~bh; break;
+        case 2: rlo = a | b; rhi = ah | bh; break;
+        case 3: rlo = a | ~b; rhi = ah | ~bh; break;
+        case 4: rlo = a ^ b; rhi = ah ^ bh; break;
+        case 5: // BSL: (Vd & Vn) | (~Vd & Vm)
+          rlo = (d & a) | (~d & b); rhi = (dh & ah) | (~dh & bh); break;
+        case 6: // BIT: (Vm & Vn) | (~Vm & Vd)
+          rlo = (b & a) | (~b & d); rhi = (bh & ah) | (~bh & dh); break;
+        default: // BIF: (Vm & Vd) | (~Vm & Vn)
+          rlo = (b & d) | (~b & a); rhi = (bh & dh) | (~bh & ah); break;
+      }
+      s.vlo[rd] = rlo;
+      s.vhi[rd] = Q ? rhi : 0;
+      return true;
     }
-    if (size > 3) GV_UNDEF();
+
+    if (opcode == 0x14u || opcode == 0x15u || opcode == 0x17u) {
+      // Pairwise SMAXP/UMAXP, SMINP/UMINP, ADDP.
+      if (opcode == 0x17u) {
+        if (U || (size == 3u && !Q)) GV_UNDEF();
+      } else {
+        if (size == 3u) GV_UNDEF();
+      }
+      unsigned bits = 8u << size;
+      unsigned full_lanes = 128u / bits;
+      unsigned count = Q ? full_lanes : (full_lanes / 2u);
+      unsigned half = count / 2u;
+      uint64_t mask = ones(bits);
+      for (unsigned i = 0; i < half; ++i) {
+        uint64_t a0 = vec_get_lane(s, rn, 2 * i, bits);
+        uint64_t a1 = vec_get_lane(s, rn, 2 * i + 1, bits);
+        uint64_t b0 = vec_get_lane(s, rm, 2 * i, bits);
+        uint64_t b1 = vec_get_lane(s, rm, 2 * i + 1, bits);
+        uint64_t ra, rb;
+        if (opcode == 0x17u) {
+          ra = (a0 + a1) & mask;
+          rb = (b0 + b1) & mask;
+        } else if (opcode == 0x14u) {
+          if (U) {
+            ra = a0 > a1 ? a0 : a1;
+            rb = b0 > b1 ? b0 : b1;
+          } else {
+            int64_t x = (int64_t)sext(a0, bits), y = (int64_t)sext(a1, bits);
+            int64_t u = (int64_t)sext(b0, bits), v = (int64_t)sext(b1, bits);
+            ra = (uint64_t)(x > y ? x : y) & mask;
+            rb = (uint64_t)(u > v ? u : v) & mask;
+          }
+        } else {
+          if (U) {
+            ra = a0 < a1 ? a0 : a1;
+            rb = b0 < b1 ? b0 : b1;
+          } else {
+            int64_t x = (int64_t)sext(a0, bits), y = (int64_t)sext(a1, bits);
+            int64_t u = (int64_t)sext(b0, bits), v = (int64_t)sext(b1, bits);
+            ra = (uint64_t)(x < y ? x : y) & mask;
+            rb = (uint64_t)(u < v ? u : v) & mask;
+          }
+        }
+        vec_set_lane(s, rd, i, bits, ra);
+        vec_set_lane(s, rd, half + i, bits, rb);
+      }
+      if (!Q) s.vhi[rd] = 0;
+      return true;
+    }
+
+    // Validation rules mirroring the ARM ARM.
+    if (opcode == 0x13u && U && size != 0u) GV_UNDEF();
+    bool listed = (opcode == 0x00u || opcode == 0x02u || opcode == 0x04u ||
+                   opcode == 0x0cu || opcode == 0x0du || opcode == 0x0eu ||
+                   opcode == 0x0fu || opcode == 0x12u || opcode == 0x13u);
+    if (listed && size == 3u) GV_UNDEF();
+    if (opcode == 0x16u && (size == 0u || size == 3u)) GV_UNDEF();
+    if (opcode >= 0x18u) GV_UNDEF(); // FP three-same not implemented here
+    if (!listed && size == 3u && !Q) GV_UNDEF();
+
     unsigned bits = 8u << size;
-    unsigned lanes = 128u / bits;
+    unsigned full_lanes = 128u / bits;
+    unsigned lanes = Q ? full_lanes : (full_lanes / 2u);
     uint64_t mask = ones(bits);
-    uint64_t v = read_gpr(s, rn, false, size == 3) & mask;
-    for (unsigned i = 0; i < lanes; ++i) vec_set_lane(s, rd, i, bits, v);
+    for (unsigned i = 0; i < lanes; ++i) {
+      uint64_t a = vec_get_lane(s, rn, i, bits);
+      uint64_t b = vec_get_lane(s, rm, i, bits);
+      uint64_t r = 0;
+      switch (opcode) {
+        case 0x00u: { // SHADD / UHADD
+          if (U) {
+            uint64_t sum = a + b;
+            uint64_t lost = (sum < a) ? (1ULL << (bits - 1)) : 0ULL;
+            r = ((sum >> 1) | lost) & mask;
+          } else {
+            int64_t s = (int64_t)sext(a, bits) + (int64_t)sext(b, bits);
+            r = (uint64_t)(s >> 1) & mask;
+          }
+          break;
+        }
+        case 0x01u: { // SQADD / UQADD
+          if (U) {
+            uint64_t sum = a + b;
+            r = (sum > mask || sum < a) ? mask : sum;
+          } else {
+            int64_t s = (int64_t)sext(a, bits) + (int64_t)sext(b, bits);
+            int64_t lo = -(int64_t)(1ULL << (bits - 1));
+            int64_t hi = (int64_t)((1ULL << (bits - 1)) - 1ULL);
+            if (s < lo) s = lo;
+            if (s > hi) s = hi;
+            r = (uint64_t)s & mask;
+          }
+          break;
+        }
+        case 0x02u: { // SRHADD / URHADD
+          if (U) {
+            uint64_t sum = a + b + 1ULL;
+            uint64_t lost = (sum < a || (sum == 0 && a == mask && b == mask)) ? (1ULL << (bits - 1)) : 0ULL;
+            if (sum < a) lost = 1ULL << (bits - 1);
+            else if (a + b > mask && sum <= a) lost = 1ULL << (bits - 1);
+            r = ((sum >> 1) | lost) & mask;
+          } else {
+            int64_t s = (int64_t)sext(a, bits) + (int64_t)sext(b, bits) + 1;
+            r = (uint64_t)(s >> 1) & mask;
+          }
+          break;
+        }
+        case 0x04u: { // SHSUB / UHSUB
+          if (U) {
+            int64_t s = (int64_t)a - (int64_t)b;
+            r = (uint64_t)(s >> 1) & mask;
+          } else {
+            int64_t s = (int64_t)sext(a, bits) - (int64_t)sext(b, bits);
+            r = (uint64_t)(s >> 1) & mask;
+          }
+          break;
+        }
+        case 0x05u: { // SQSUB / UQSUB
+          if (U) {
+            r = (a < b) ? 0ULL : (a - b);
+          } else {
+            int64_t s = (int64_t)sext(a, bits) - (int64_t)sext(b, bits);
+            int64_t lo = -(int64_t)(1ULL << (bits - 1));
+            int64_t hi = (int64_t)((1ULL << (bits - 1)) - 1ULL);
+            if (s < lo) s = lo;
+            if (s > hi) s = hi;
+            r = (uint64_t)s & mask;
+          }
+          break;
+        }
+        case 0x06u: { // CMGT / CMHI
+          bool cmp = U ? (a > b) : ((int64_t)sext(a, bits) > (int64_t)sext(b, bits));
+          r = cmp ? mask : 0ULL;
+          break;
+        }
+        case 0x07u: { // CMGE / CMHS
+          bool cmp = U ? (a >= b) : ((int64_t)sext(a, bits) >= (int64_t)sext(b, bits));
+          r = cmp ? mask : 0ULL;
+          break;
+        }
+        case 0x08u: { // SSHL / USHL
+          int32_t sh = (int32_t)(int8_t)(b & 0xFFu);
+          if (sh >= 0) {
+            if ((uint32_t)sh >= bits) r = 0;
+            else r = (a << sh) & mask;
+          } else {
+            uint32_t rs = (uint32_t)(-sh);
+            if (rs >= bits) {
+              if (!U && (sext(a, bits) >> (bits - 1))) r = mask;
+              else r = 0;
+            } else if (U) {
+              r = (a >> rs) & mask;
+            } else {
+              r = (uint64_t)((int64_t)sext(a, bits) >> rs) & mask;
+            }
+          }
+          break;
+        }
+        case 0x0cu: { // SMAX / UMAX
+          if (U) r = a > b ? a : b;
+          else {
+            int64_t x = (int64_t)sext(a, bits), y = (int64_t)sext(b, bits);
+            r = (uint64_t)(x > y ? x : y) & mask;
+          }
+          break;
+        }
+        case 0x0du: { // SMIN / UMIN
+          if (U) r = a < b ? a : b;
+          else {
+            int64_t x = (int64_t)sext(a, bits), y = (int64_t)sext(b, bits);
+            r = (uint64_t)(x < y ? x : y) & mask;
+          }
+          break;
+        }
+        case 0x0eu: { // SABD / UABD
+          if (U) r = a > b ? (a - b) : (b - a);
+          else {
+            int64_t x = (int64_t)sext(a, bits), y = (int64_t)sext(b, bits);
+            r = (uint64_t)(x > y ? x - y : y - x) & mask;
+          }
+          break;
+        }
+        case 0x0fu: { // SABA / UABA
+          uint64_t acc = vec_get_lane(s, rd, i, bits);
+          uint64_t d;
+          if (U) d = a > b ? (a - b) : (b - a);
+          else {
+            int64_t x = (int64_t)sext(a, bits), y = (int64_t)sext(b, bits);
+            d = (uint64_t)(x > y ? x - y : y - x) & mask;
+          }
+          r = (acc + d) & mask;
+          break;
+        }
+        case 0x10u: { // ADD / SUB
+          r = U ? ((a - b) & mask) : ((a + b) & mask);
+          break;
+        }
+        case 0x11u: { // CMTST (U=0) / CMEQ (U=1)
+          if (U) r = (a == b) ? mask : 0ULL;
+          else r = ((a & b) != 0) ? mask : 0ULL;
+          break;
+        }
+        case 0x12u: { // MLA / MLS
+          uint64_t acc = vec_get_lane(s, rd, i, bits);
+          uint64_t prod = (a * b) & mask;
+          r = U ? ((acc - prod) & mask) : ((acc + prod) & mask);
+          break;
+        }
+        case 0x13u: { // MUL / PMUL
+          if (U) {
+            uint64_t prod = 0;
+            for (unsigned k = 0; k < 8; ++k) {
+              if ((b >> k) & 1ULL) prod ^= (a << k);
+            }
+            r = prod & 0xFFULL;
+          } else {
+            r = (a * b) & mask;
+          }
+          break;
+        }
+        default:
+          GV_UNDEF();
+      }
+      vec_set_lane(s, rd, i, bits, r);
+    }
+    if (!Q) s.vhi[rd] = 0;
     return true;
   }
 
-  // UMOV / INS (vector element <-> GPR).
-  if (((inst >> 24) & 0x1Fu) == 0x0Eu && (((inst >> 29) & 1u) == 0u) &&
-      (((inst >> 21) & 1u) == 0u) &&
-      (((inst >> 10) & 0x3Fu) == 0x0Fu || ((inst >> 10) & 0x3Fu) == 0x07u)) {
-    bool is_umov = (((inst >> 10) & 0x3Fu) == 0x0Fu);
-    uint32_t imm5 = (inst >> 16) & 0x1Fu;
+  // AdvSIMD two-register miscellaneous (integer subset).
+  if ((inst & 0x9F3E0C00u) == 0x0E200800u) {
+    uint32_t size = (inst >> 22) & 3u;
+    uint32_t opcode = (inst >> 12) & 0x1Fu;
+    bool U = ((inst >> 29) & 1u) != 0;
+    bool Q = ((inst >> 30) & 1u) != 0;
     uint32_t rn = (inst >> 5) & 0x1Fu;
     uint32_t rd = inst & 0x1Fu;
-    if (imm5 == 0) GV_UNDEF();
-    unsigned size = 0;
-    while (((imm5 >> size) & 1u) == 0u && size < 4) ++size;
-    if (size > 3) GV_UNDEF();
+    if (opcode == 0x0u || opcode == 0x1u) { // REV64 / REV32 / REV16
+      int op = (int)(opcode << 1) | (U ? 1 : 0);
+      int opsz = op + (int)size;
+      if (opsz >= 3) GV_UNDEF();
+      int grp_size = 3 - opsz;
+      unsigned dsize = Q ? 128u : 64u;
+      if (size == 0) {
+        unsigned grp_bits = 8u << grp_size;
+        unsigned groups = dsize / grp_bits;
+        for (unsigned i = 0; i < groups; ++i) {
+          uint64_t v = vec_get_lane(s, rn, i, grp_bits);
+          uint64_t r = reverse_bytes(v, grp_bits / 8u);
+          vec_set_lane(s, rd, i, grp_bits, r);
+        }
+      } else {
+        unsigned esize = 8u << size;
+        unsigned elements = dsize / esize;
+        unsigned revmask = (1u << grp_size) - 1u;
+        uint64_t out_lo = 0, out_hi = 0;
+        for (unsigned i = 0; i < elements; ++i) {
+          unsigned e_rev = (i & 0xFu) ^ revmask;
+          unsigned off = e_rev * esize;
+          uint64_t v = vec_get_lane(s, rn, i, esize);
+          if (off < 64) out_lo |= v << off;
+          else out_hi |= v << (off - 64);
+        }
+        s.vlo[rd] = out_lo;
+        s.vhi[rd] = Q ? out_hi : 0;
+      }
+      if (!Q) s.vhi[rd] = 0;
+      return true;
+    }
+    if (opcode == 0x5u) { // CNT / NOT / RBIT
+      unsigned bits = 8u << size;
+      if (!((U && size <= 1u) || (!U && size == 0u))) GV_UNDEF();
+      unsigned lanes = (Q ? 128u : 64u) / bits;
+      for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t v = vec_get_lane(s, rn, i, bits);
+        uint64_t r = 0;
+        if (!U) { // CNT
+          for (unsigned k = 0; k < bits; ++k) r += (v >> k) & 1ULL;
+        } else if (size == 0u) { // NOT
+          r = (~v) & ones(bits);
+        } else { // RBIT
+          r = reverse_bits(v, bits);
+        }
+        vec_set_lane(s, rd, i, bits, r);
+      }
+      if (!Q) s.vhi[rd] = 0;
+      return true;
+    }
+    if (opcode == 0x4u && size != 3u) { // CLS / CLZ
+      unsigned bits = 8u << size;
+      unsigned lanes = (Q ? 128u : 64u) / bits;
+      for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t a = vec_get_lane(s, rn, i, bits);
+        uint64_t r;
+        if (U) { // CLZ
+          r = clz_width(a, bits == 64u);
+          if (bits < 64u) r -= (64u - bits);
+        } else { // CLS
+          uint64_t shifted = (uint64_t)((int64_t)sext(a, bits) >> 1);
+          uint64_t x = a ^ shifted;
+          uint32_t lz = clz64(x << (64u - bits));
+          r = (uint64_t)(lz - 1u);
+        }
+        vec_set_lane(s, rd, i, bits, r);
+      }
+      if (!Q) s.vhi[rd] = 0;
+      return true;
+    }
+    if (opcode == 0x8u || opcode == 0x9u || opcode == 0xau || opcode == 0xbu) {
+      // CMGT/CMGE/CMEQ/CMLE/CMLT/ABS/NEG (zero compare / two source).
+      if (size == 3u && !Q) GV_UNDEF();
+      if (opcode == 0xau && U) GV_UNDEF();
+      unsigned bits = 8u << size;
+      unsigned lanes = (Q ? 128u : 64u) / bits;
+      uint64_t mask = ones(bits);
+      for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t a = vec_get_lane(s, rn, i, bits);
+        uint64_t r = 0;
+        if (opcode == 0xbu) { // ABS / NEG
+          if (U) r = (uint64_t)(-(int64_t)sext(a, bits)) & mask;
+          else {
+            int64_t x = (int64_t)sext(a, bits);
+            r = (uint64_t)(x < 0 ? -x : x) & mask;
+          }
+        } else if (opcode == 0x8u) { // CMGT / CMGE
+          int64_t x = (int64_t)sext(a, bits);
+          r = (U ? (x >= 0) : (x > 0)) ? mask : 0ULL;
+        } else if (opcode == 0x9u) { // CMEQ / CMLE
+          int64_t x = (int64_t)sext(a, bits);
+          r = (U ? (x <= 0) : (x == 0)) ? mask : 0ULL;
+        } else { // CMLT
+          int64_t x = (int64_t)sext(a, bits);
+          r = (x < 0) ? mask : 0ULL;
+        }
+        vec_set_lane(s, rd, i, bits, r);
+      }
+      if (!Q) s.vhi[rd] = 0;
+      return true;
+    }
+    GV_UNDEF();
+  }
+
+  // AdvSIMD across lanes: ADDV, SMAXV/UMAXV, SMINV/UMINV, SADDLV/UADDLV.
+  if ((inst & 0x9F3E0C00u) == 0x0E300800u) {
+    uint32_t rd = inst & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t size = (inst >> 22) & 3u;
+    uint32_t opcode = (inst >> 12) & 0x1Fu;
+    bool Q = ((inst >> 30) & 1u) != 0;
+    bool U = ((inst >> 29) & 1u) != 0;
+    if (opcode == 0x1bu) {
+      if (U) GV_UNDEF();
+    } else if (!(opcode == 0x03u || opcode == 0x0au || opcode == 0x1au)) {
+      GV_UNDEF();
+    }
+    if (size == 3u || (size == 2u && !Q)) GV_UNDEF();
     unsigned bits = 8u << size;
-    unsigned lane = imm5 >> (size + 1);
-    if (lane >= 128u / bits) GV_UNDEF();
-    if (is_umov) {
-      uint64_t v = vec_get_lane(s, rn, lane, bits);
-      write_gpr(s, rd, v, false, size == 3);
+    uint64_t mask = ones(bits);
+    unsigned elements = (Q ? 128u : 64u) / bits;
+    uint64_t res = 0;
+    uint64_t first = vec_get_lane(s, rn, 0, bits);
+    if (opcode == 0x03u) res = (uint64_t)sext(first, bits);
+    else if (!U) res = (uint64_t)sext(first, bits);
+    else res = first;
+    for (unsigned i = 1; i < elements; ++i) {
+      uint64_t a = vec_get_lane(s, rn, i, bits);
+      if (opcode == 0x03u || opcode == 0x1bu) {
+        int64_t v = U ? (int64_t)a : (int64_t)sext(a, bits);
+        if (opcode == 0x1bu) v = (int64_t)sext(a, bits);
+        res += (uint64_t)v;
+      } else if (opcode == 0x0au) {
+        if (U) res = res > a ? res : a;
+        else res = (int64_t)res > (int64_t)sext(a, bits) ? res : sext(a, bits);
+      } else {
+        if (U) res = res < a ? res : a;
+        else res = (int64_t)res < (int64_t)sext(a, bits) ? res : sext(a, bits);
+      }
+    }
+    unsigned out_bits = (opcode == 0x03u) ? (bits * 2u) : bits;
+    if (out_bits < 64u) res &= ones(out_bits);
+    s.vlo[rd] = res;
+    s.vhi[rd] = 0;
+    return true;
+  }
+
+  // AdvSIMD copy: DUP (element/general), INS (element/general), UMOV/SMOV.
+  if ((inst & 0x9FE08400u) == 0x0E000400u) {
+    uint32_t rd = inst & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t imm4 = (inst >> 11) & 0xFu;
+    bool op = ((inst >> 29) & 1u) != 0;
+    bool Q = ((inst >> 30) & 1u) != 0;
+    uint32_t imm5 = (inst >> 16) & 0x1Fu;
+    if (imm5 == 0) GV_UNDEF();
+    if (op) { // INS (element)
+      if (!Q) GV_UNDEF();
+      unsigned size = ctz32_g(imm5);
+      if (size > 3u) GV_UNDEF();
+      unsigned bits = 8u << size;
+      unsigned src_idx = imm4 >> size;
+      unsigned dst_idx = imm5 >> (1u + size);
+      if (src_idx >= 128u / bits || dst_idx >= 128u / bits) GV_UNDEF();
+      uint64_t v = vec_get_lane(s, rn, src_idx, bits);
+      vec_set_lane(s, rd, dst_idx, bits, v);
+      return true;
+    }
+    if (imm4 == 0u) { // DUP (element, vector)
+      unsigned size = ctz32_g(imm5);
+      if (size > 3u || (size == 3u && !Q)) GV_UNDEF();
+      unsigned bits = 8u << size;
+      unsigned index = imm5 >> (1u + size);
+      if (index >= (128u / bits)) GV_UNDEF();
+      uint64_t v = vec_get_lane(s, rn, index, bits);
+      unsigned lanes = (Q ? 128u : 64u) / bits;
+      for (unsigned i = 0; i < lanes; ++i) vec_set_lane(s, rd, i, bits, v);
+      if (!Q) s.vhi[rd] = 0;
+      return true;
+    }
+    if (imm4 == 1u) { // DUP (general)
+      unsigned size = ctz32_g(imm5);
+      if (size > 3u || (size == 3u && !Q)) GV_UNDEF();
+      unsigned bits = 8u << size;
+      uint64_t v = read_gpr(s, rn, false, size == 3u) & ones(bits);
+      unsigned lanes = (Q ? 128u : 64u) / bits;
+      for (unsigned i = 0; i < lanes; ++i) vec_set_lane(s, rd, i, bits, v);
+      if (!Q) s.vhi[rd] = 0;
+      return true;
+    }
+    if (imm4 == 3u) { // INS (general)
+      if (!Q) GV_UNDEF();
+      unsigned size = ctz32_g(imm5);
+      if (size > 3u) GV_UNDEF();
+      unsigned bits = 8u << size;
+      unsigned idx = imm5 >> (1u + size);
+      if (idx >= 128u / bits) GV_UNDEF();
+      uint64_t v = read_gpr(s, rn, false, size == 3u);
+      vec_set_lane(s, rd, idx, bits, v);
+      return true;
+    }
+    if (imm4 == 5u || imm4 == 7u) { // SMOV / UMOV
+      unsigned size = ctz32_g(imm5);
+      bool is_signed = (imm4 == 5u);
+      if (is_signed) {
+        if (size > 2u || (size == 2u && !Q)) GV_UNDEF();
+      } else {
+        if (size > 3u || (size < 3u && Q) || (size == 3u && !Q)) GV_UNDEF();
+      }
+      unsigned bits = 8u << size;
+      unsigned element = imm5 >> (1u + size);
+      if (element >= 128u / bits) GV_UNDEF();
+      uint64_t v = vec_get_lane(s, rn, element, bits);
+      if (is_signed) {
+        int64_t sv = (int64_t)sext(v, bits);
+        if (Q) write_gpr(s, rd, (uint64_t)sv, false, true);
+        else write_gpr(s, rd, (uint64_t)(uint32_t)(int32_t)sv, false, false);
+      } else {
+        write_gpr(s, rd, v, false, size == 3u);
+      }
+      return true;
+    }
+    GV_UNDEF();
+  }
+
+  // AdvSIMD modified immediate (MOVI/MVNI/ORR/BIC immediate).
+  if ((inst & 0x9FF80400u) == 0x0F000400u) {
+    uint32_t rd = inst & 0x1Fu;
+    uint32_t cmode = (inst >> 12) & 0xFu;
+    bool o2 = ((inst >> 11) & 1u) != 0;
+    uint64_t abcdefgh = (((inst >> 16) & 7u) << 5) | ((inst >> 5) & 0x1Fu);
+    bool is_neg = ((inst >> 29) & 1u) != 0;
+    bool Q = ((inst >> 30) & 1u) != 0;
+    if (o2 || (cmode == 0xfu && is_neg && !Q)) GV_UNDEF();
+    uint64_t imm = abcdefgh;
+    uint64_t val = 0;
+    bool early = false;
+    switch (cmode) {
+      case 0: case 1: break;
+      case 2: case 3: imm <<= 8; break;
+      case 4: case 5: imm <<= 16; break;
+      case 6: case 7: imm <<= 24; break;
+      case 8: case 9: imm |= imm << 16; break;
+      case 10: case 11: imm = (imm << 8) | (imm << 24); break;
+      case 12: imm = (imm << 8) | 0xffULL; break;
+      case 13: imm = (imm << 16) | 0xffffULL; break;
+      case 14:
+        if (is_neg) {
+          val = 0;
+          for (int n = 0; n < 8; ++n)
+            if (imm & (1ULL << n)) val |= 0xffULL << (n * 8);
+          early = true;
+        } else {
+          imm |= (imm << 8) | (imm << 16) | (imm << 24);
+        }
+        break;
+      case 15:
+        if (is_neg) {
+          uint64_t imm64 = (imm & 0x3fULL) << 48;
+          if (imm & 0x80ULL) imm64 |= 0x8000000000000000ULL;
+          if (imm & 0x40ULL) imm64 |= 0x3fc0000000000000ULL;
+          else imm64 |= 0x4000000000000000ULL;
+          val = imm64;
+          early = true;
+        } else {
+          imm = ((imm & 0x80ULL) << 24) | ((imm & 0x3fULL) << 19) |
+                ((imm & 0x40ULL) ? (0x1fULL << 25) : (1ULL << 30));
+        }
+        break;
+      default: break;
+    }
+    if (!early) {
+      uint32_t w = (uint32_t)imm;
+      uint64_t dup = (uint64_t)w | ((uint64_t)w << 32);
+      val = is_neg ? ~dup : dup;
+    }
+    bool orr_bic = ((cmode & 0x9u) == 0x1u) || ((cmode & 0xdu) == 0x9u);
+    if (!orr_bic) {
+      s.vlo[rd] = val;
+      s.vhi[rd] = Q ? val : 0;
     } else {
-      uint64_t v = read_gpr(s, rn, false, size == 3);
-      vec_set_lane(s, rd, lane, bits, v);
+      if (is_neg) {
+        s.vlo[rd] &= val;
+        if (Q) s.vhi[rd] &= val; else s.vhi[rd] = 0;
+      } else {
+        s.vlo[rd] |= val;
+        if (Q) s.vhi[rd] |= val; else s.vhi[rd] = 0;
+      }
+    }
+    return true;
+  }
+
+  // AdvSIMD shift by immediate (subset: right/left shifts and widening shifts).
+  if ((inst & 0x9F800400u) == 0x0F000400u) {
+    uint32_t rd = inst & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t opcode = (inst >> 11) & 0x1Fu;
+    uint32_t immb = (inst >> 16) & 7u;
+    uint32_t immh = (inst >> 19) & 0xFu;
+    bool U = ((inst >> 29) & 1u) != 0;
+    bool Q = ((inst >> 30) & 1u) != 0;
+    if (immh == 0) GV_UNDEF();
+    unsigned size = 31u - clz32(immh);
+    if (size > 3u) GV_UNDEF();
+    if ((immh & 8u) && !Q) GV_UNDEF();
+    uint32_t immhb = (immh << 3) | immb;
+    unsigned bits = 8u << size;
+    uint64_t mask = ones(bits);
+    if (opcode == 0x00u || opcode == 0x02u || opcode == 0x04u ||
+        opcode == 0x06u || opcode == 0x08u) {
+      if (opcode == 0x08u && !U) GV_UNDEF();
+      int shift = (int)(2u * bits) - (int)immhb;
+      if (shift <= 0) GV_UNDEF();
+      unsigned lanes = (Q ? 128u : 64u) / bits;
+      for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t a = vec_get_lane(s, rn, i, bits);
+        uint64_t r = 0;
+        if (opcode == 0x08u) { // SRI: shift right and insert into high bits
+          uint64_t keepmask =
+              ((unsigned)shift >= bits) ? mask : (mask & ~((1ULL << (bits - shift)) - 1ULL));
+          uint64_t rdv = vec_get_lane(s, rd, i, bits);
+          r = (((unsigned)shift >= bits) ? 0ULL : (a >> shift)) | (rdv & keepmask);
+        } else if (opcode == 0x00u || opcode == 0x02u) { // SSHR/USHR (+accum)
+          if ((unsigned)shift >= bits) {
+            r = (!U && (sext(a, bits) >> (bits - 1))) ? mask : 0ULL;
+          } else if (U) {
+            r = (a >> shift) & mask;
+          } else {
+            r = (uint64_t)((int64_t)sext(a, bits) >> shift) & mask;
+          }
+          if (opcode == 0x02u) r = (r + vec_get_lane(s, rd, i, bits)) & mask;
+        } else { // SRSHR/URSHR, SRSRA/URSRA
+          uint64_t add = 1ULL << (shift - 1);
+          if (U) {
+            uint64_t sum = a + add;
+            r = (sum >> shift) & mask;
+          } else {
+            int64_t sv = (int64_t)sext(a, bits) + (int64_t)add;
+            r = (uint64_t)(sv >> shift) & mask;
+          }
+          if (opcode == 0x06u) r = (r + vec_get_lane(s, rd, i, bits)) & mask;
+        }
+        vec_set_lane(s, rd, i, bits, r);
+      }
+      if (!Q) s.vhi[rd] = 0;
+      return true;
+    }
+    if (opcode == 0x0au) { // SHL / SLI
+      int shift = (int)immhb - (int)bits;
+      if (shift < 0 || (unsigned)shift >= bits) GV_UNDEF();
+      unsigned lanes = (Q ? 128u : 64u) / bits;
+      for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t a = vec_get_lane(s, rn, i, bits);
+        uint64_t r = (a << shift) & mask;
+        if (U) {
+          uint64_t lowmask = shift == 0 ? 0ULL : ((1ULL << shift) - 1ULL);
+          r |= vec_get_lane(s, rd, i, bits) & lowmask;
+        }
+        vec_set_lane(s, rd, i, bits, r);
+      }
+      if (!Q) s.vhi[rd] = 0;
+      return true;
+    }
+    if (opcode == 0x14u) { // SSHLL / USHLL
+      if (size >= 3u) GV_UNDEF();
+      int shift = (int)immhb - (int)bits;
+      if (shift < 0 || (unsigned)shift >= bits) GV_UNDEF();
+      unsigned elements = 64u / bits;
+      unsigned base_lane = Q ? elements : 0u;
+      unsigned dbits = bits * 2u;
+      for (unsigned i = 0; i < elements; ++i) {
+        uint64_t a = vec_get_lane(s, rn, base_lane + i, bits);
+        uint64_t wide = U ? a : (uint64_t)sext(a, bits);
+        uint64_t r = (wide << shift) & ones(dbits);
+        vec_set_lane(s, rd, i, dbits, r);
+      }
+      return true;
+    }
+    GV_UNDEF();
+  }
+
+  // AdvSIMD TBL / TBX.
+  if ((inst & 0xBF208C00u) == 0x0E000000u) {
+    uint32_t op2 = (inst >> 22) & 3u;
+    bool Q = ((inst >> 30) & 1u) != 0;
+    uint32_t rm = (inst >> 16) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rd = inst & 0x1Fu;
+    bool is_tbx = ((inst >> 12) & 1u) != 0;
+    unsigned len = (((inst >> 13) & 3u) + 1u) * 16u;
+    if (op2 != 0) GV_UNDEF();
+    unsigned out_bytes = Q ? 16u : 8u;
+    uint8_t out[16];
+    for (unsigned i = 0; i < out_bytes; ++i) {
+      uint64_t idx = vec_get_lane(s, rm, i, 8u);
+      if (idx < len) {
+        uint32_t treg = (rn + (uint32_t)(idx / 16u)) & 31u;
+        uint64_t tv = vec_get_lane(s, treg, (unsigned)(idx % 16u), 8u);
+        out[i] = (uint8_t)tv;
+      } else {
+        out[i] = is_tbx ? (uint8_t)vec_get_lane(s, rd, i, 8u) : 0;
+      }
+    }
+    for (unsigned i = 0; i < out_bytes; ++i) vec_set_lane(s, rd, i, 8u, out[i]);
+    if (!Q) s.vhi[rd] = 0;
+    return true;
+  }
+
+  // AdvSIMD ZIP/UZP/TRN.
+  if ((inst & 0xBF208C00u) == 0x0E000800u) {
+    uint32_t rd = inst & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rm = (inst >> 16) & 0x1Fu;
+    uint32_t size = (inst >> 22) & 3u;
+    uint32_t opcode = (inst >> 12) & 3u;
+    bool part = ((inst >> 14) & 1u) != 0;
+    bool Q = ((inst >> 30) & 1u) != 0;
+    if (opcode == 0 || (size == 3u && !Q)) GV_UNDEF();
+    unsigned esize = 8u << size;
+    unsigned datasize = Q ? 128u : 64u;
+    unsigned elements = datasize / esize;
+    for (unsigned i = 0; i < elements; ++i) {
+      uint64_t v = 0;
+      if (opcode == 1u) { // UZP
+        unsigned midpoint = elements / 2u;
+        if (i < midpoint) v = vec_get_lane(s, rn, 2u * i + (part ? 1u : 0u), esize);
+        else v = vec_get_lane(s, rm, 2u * (i - midpoint) + (part ? 1u : 0u), esize);
+      } else if (opcode == 2u) { // TRN
+        if (i & 1u) v = vec_get_lane(s, rm, (i & ~1u) + (part ? 1u : 0u), esize);
+        else v = vec_get_lane(s, rn, (i & ~1u) + (part ? 1u : 0u), esize);
+      } else { // ZIP
+        unsigned base = (part ? 1u : 0u) * elements / 2u;
+        if (i & 1u) v = vec_get_lane(s, rm, base + (i >> 1), esize);
+        else v = vec_get_lane(s, rn, base + (i >> 1), esize);
+      }
+      vec_set_lane(s, rd, i, esize, v);
+    }
+    if (!Q) s.vhi[rd] = 0;
+    return true;
+  }
+
+  // AdvSIMD EXT.
+  if ((inst & 0xBF208400u) == 0x2E000000u) {
+    bool Q = ((inst >> 30) & 1u) != 0;
+    uint32_t op2 = (inst >> 22) & 3u;
+    uint32_t imm4 = (inst >> 11) & 0xFu;
+    uint32_t rm = (inst >> 16) & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rd = inst & 0x1Fu;
+    if (op2 != 0) GV_UNDEF();
+    int pos = (int)imm4 * 8;
+    if (!Q && (imm4 & 8u)) GV_UNDEF();
+    if (!Q) {
+      uint64_t lo = s.vlo[rn];
+      uint64_t hi = s.vlo[rm];
+      uint64_t res;
+      if (pos == 0) res = lo;
+      else if (pos >= 64) res = hi >> (pos - 64);
+      else res = (lo >> pos) | (hi << (64 - pos));
+      s.vlo[rd] = res;
+      s.vhi[rd] = 0;
+    } else {
+      uint64_t w[4] = {s.vlo[rn], s.vhi[rn], s.vlo[rm], s.vhi[rm]};
+      unsigned ws = (unsigned)pos / 64u;
+      unsigned bs = (unsigned)pos % 64u;
+      uint64_t lo = 0, hi = 0;
+      if (bs == 0) {
+        lo = w[ws];
+        hi = (ws + 1 < 4) ? w[ws + 1] : 0;
+      } else {
+        lo = (w[ws] >> bs) | ((ws + 1 < 4) ? (w[ws + 1] << (64 - bs)) : 0);
+        hi = (ws + 1 < 4 ? (w[ws + 1] >> bs) : 0) |
+             ((ws + 2 < 4) ? (w[ws + 2] << (64 - bs)) : 0);
+      }
+      s.vlo[rd] = lo;
+      s.vhi[rd] = hi;
+    }
+    return true;
+  }
+
+  // AdvSIMD load/store multiple structures (LD1/ST1/LD2/ST2/LD3/ST3/LD4/ST4):
+  // bits 29:24 = 0b001100.
+  if ((inst & 0xBF000000u) == 0x0C000000u) {
+    bool Q = ((inst >> 30) & 1u) != 0;
+    bool L = ((inst >> 22) & 1u) != 0;
+    bool postidx = ((inst >> 23) & 1u) != 0;
+    uint32_t rm = (inst >> 16) & 0x1Fu;
+    uint32_t opcode = (inst >> 12) & 0xFu;
+    uint32_t size = (inst >> 10) & 3u;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rt = inst & 0x1Fu;
+    if (((inst >> 21) & 1u) != 0) GV_UNDEF();
+    if (!postidx && rm != 0) GV_UNDEF();
+    uint32_t rpt = 0, selem = 0;
+    switch (opcode) {
+      case 0x0: rpt = 1; selem = 4; break;
+      case 0x2: rpt = 4; selem = 1; break;
+      case 0x4: rpt = 1; selem = 3; break;
+      case 0x6: rpt = 3; selem = 1; break;
+      case 0x7: rpt = 1; selem = 1; break;
+      case 0x8: rpt = 1; selem = 2; break;
+      case 0xa: rpt = 2; selem = 1; break;
+      default: GV_UNDEF();
+    }
+    if (size == 3u && !Q && selem != 1) GV_UNDEF();
+    unsigned reg_bytes = Q ? 16u : 8u;
+    unsigned elem_bits = 8u << size;
+    unsigned elements = reg_bytes / (elem_bits / 8u);
+    unsigned total = rpt * selem * reg_bytes;
+    uint64_t addr = read_gpr(s, rn, true, true);
+    uint64_t cur = addr;
+    for (uint32_t r = 0; r < rpt; ++r) {
+      for (unsigned e = 0; e < elements; ++e) {
+        for (uint32_t xs = 0; xs < selem; ++xs) {
+          uint32_t tt = (rt + r + xs) & 31u;
+          if (L) {
+            uint64_t v = 0;
+            if (!mem_read(s, cur, 1u << size, v)) GV_FAULT(cur);
+            vec_set_lane(s, tt, e, elem_bits, v & ones(elem_bits));
+          } else {
+            uint64_t v = vec_get_lane(s, tt, e, elem_bits);
+            if (!mem_write(s, cur, 1u << size, v)) GV_FAULT(cur);
+          }
+          cur += (1u << size);
+        }
+      }
+    }
+    if (L && !Q) {
+      for (uint32_t r = 0; r < rpt * selem; ++r) {
+        s.vhi[(rt + r) & 31u] = 0;
+      }
+    }
+    if (postidx) {
+      uint64_t delta = (rm == 31) ? (uint64_t)total : read_gpr(s, rm, false, true);
+      write_gpr(s, rn, addr + delta, true, true);
+    }
+    return true;
+  }
+
+  // AdvSIMD load/store single structure (lane / replicate): bits 29:24 = 0b001101.
+  if ((inst & 0xBF000000u) == 0x0D000000u) {
+    bool Q = ((inst >> 30) & 1u) != 0;
+    bool L = ((inst >> 22) & 1u) != 0;
+    bool R = ((inst >> 21) & 1u) != 0;
+    bool postidx = ((inst >> 23) & 1u) != 0;
+    uint32_t rm = (inst >> 16) & 0x1Fu;
+    uint32_t opc = (inst >> 13) & 7u;
+    bool S = ((inst >> 12) & 1u) != 0;
+    uint32_t size = (inst >> 10) & 3u;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rt = inst & 0x1Fu;
+    if (!postidx && rm != 0) GV_UNDEF();
+    uint32_t scale = (opc >> 1) & 3u;
+    uint32_t selem = (((opc & 1u) << 1) | (R ? 1u : 0u)) + 1u;
+    uint32_t index = ((Q ? 1u : 0u) << 3) | ((S ? 1u : 0u) << 2) | size;
+    bool replicate = false;
+    if (scale == 3u) {
+      if (!L || S) GV_UNDEF();
+      scale = size;
+      replicate = true;
+    } else if (scale == 1u) {
+      if (size & 1u) GV_UNDEF();
+      index >>= 1;
+    } else if (scale == 2u) {
+      if (size & 1u) {
+        if (S) GV_UNDEF();
+        index >>= 3;
+        scale = 3u;
+      } else {
+        index >>= 2;
+      }
+    }
+    unsigned elem_bytes = 1u << scale;
+    unsigned elem_bits = elem_bytes * 8u;
+    unsigned lanes = (Q ? 16u : 8u) / elem_bytes;
+    if (!replicate && index >= lanes) GV_UNDEF();
+    uint64_t addr = read_gpr(s, rn, true, true);
+    uint64_t cur = addr;
+    for (uint32_t xs = 0; xs < selem; ++xs) {
+      uint32_t tt = (rt + xs) & 31u;
+      if (replicate) {
+        uint64_t v = 0;
+        if (!mem_read(s, cur, elem_bytes, v)) GV_FAULT(cur);
+        v &= ones(elem_bits);
+        for (unsigned ln = 0; ln < lanes; ++ln) vec_set_lane(s, tt, ln, elem_bits, v);
+        if (!Q) s.vhi[tt] = 0;
+      } else if (L) {
+        uint64_t v = 0;
+        if (!mem_read(s, cur, elem_bytes, v)) GV_FAULT(cur);
+        vec_set_lane(s, tt, index, elem_bits, v & ones(elem_bits));
+        // Note: single-lane loads leave the other lanes (including the high
+        // 64 bits for the D-register form) unmodified.
+      } else {
+        uint64_t v = vec_get_lane(s, tt, index, elem_bits);
+        if (!mem_write(s, cur, elem_bytes, v)) GV_FAULT(cur);
+      }
+      cur += elem_bytes;
+    }
+    if (postidx) {
+      uint64_t total = (uint64_t)selem * elem_bytes;
+      uint64_t delta = (rm == 31) ? total : read_gpr(s, rm, false, true);
+      write_gpr(s, rn, addr + delta, true, true);
     }
     return true;
   }
@@ -2316,7 +3155,7 @@ GPUVM_HD bool a64_step(A64State& s) {
     }
     if (op0 == 3 && op1 == 0 && crn == 1 && crm == 0 && op2 == 0) { // SCTLR_EL1
       if (L) write_gpr(s, rt, s.sctlr_el1, false, true);
-      else s.sctlr_el1 = read_gpr(s, rt, false, true);
+      else { s.sctlr_el1 = read_gpr(s, rt, false, true); a64_tlb_flush(s); }
       return true;
     }
     if (op0 == 3 && op1 == 0 && crn == 1 && crm == 0 && op2 == 2) { // CPACR_EL1
@@ -2326,17 +3165,17 @@ GPUVM_HD bool a64_step(A64State& s) {
     }
     if (op0 == 3 && op1 == 0 && crn == 2 && crm == 0 && op2 == 0) { // TTBR0_EL1
       if (L) write_gpr(s, rt, s.ttbr0_el1, false, true);
-      else s.ttbr0_el1 = read_gpr(s, rt, false, true);
+      else { s.ttbr0_el1 = read_gpr(s, rt, false, true); a64_tlb_flush(s); }
       return true;
     }
     if (op0 == 3 && op1 == 0 && crn == 2 && crm == 0 && op2 == 1) { // TTBR1_EL1
       if (L) write_gpr(s, rt, s.ttbr1_el1, false, true);
-      else s.ttbr1_el1 = read_gpr(s, rt, false, true);
+      else { s.ttbr1_el1 = read_gpr(s, rt, false, true); a64_tlb_flush(s); }
       return true;
     }
     if (op0 == 3 && op1 == 0 && crn == 2 && crm == 0 && op2 == 2) { // TCR_EL1
       if (L) write_gpr(s, rt, s.tcr_el1, false, true);
-      else s.tcr_el1 = read_gpr(s, rt, false, true);
+      else { s.tcr_el1 = read_gpr(s, rt, false, true); a64_tlb_flush(s); }
       return true;
     }
     if (op0 == 3 && op1 == 0 && crn == 13 && crm == 0 && op2 == 4) { // TPIDR_EL1
