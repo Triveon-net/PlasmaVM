@@ -165,7 +165,8 @@ func ValidateAction(vm model.VM, action string) error {
 		if vm.Status == model.VMStatusStopped {
 			return errf(http.StatusConflict, CodeInvalidState, "VM %s is already stopped", vm.Name)
 		}
-		if vm.Status != model.VMStatusRunning && vm.Status != model.VMStatusPaused {
+		if vm.Status != model.VMStatusRunning && vm.Status != model.VMStatusPaused &&
+			vm.Status != model.VMStatusStarting {
 			return errf(http.StatusConflict, CodeInvalidState, "VM %s cannot be stopped from state %q", vm.Name, vm.Status)
 		}
 	case "reboot":

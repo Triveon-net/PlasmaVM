@@ -9,10 +9,12 @@ const (
 	GPUStatusReady = "ready"
 	GPUStatusError = "error"
 
-	VMStatusStopped = "stopped"
-	VMStatusRunning = "running"
-	VMStatusPaused  = "paused"
-	VMStatusError   = "error"
+	VMStatusStopped  = "stopped"
+	VMStatusStarting = "starting"
+	VMStatusRunning  = "running"
+	VMStatusStopping = "stopping"
+	VMStatusPaused   = "paused"
+	VMStatusError    = "error"
 
 	EventLevelInfo  = "info"
 	EventLevelWarn  = "warn"
@@ -86,6 +88,10 @@ type VM struct {
 	BootCount      int       `json:"boot_count"`
 	ThroughputMips float64   `json:"throughput_mips"`
 	CPUPercent     float64   `json:"cpu_percent"`
+	Steps          uint64    `json:"steps"`
+	PC             string    `json:"pc"`
+	Backend        string    `json:"backend"`
+	Error          string    `json:"error,omitempty"`
 	Console        []string  `json:"console"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
@@ -172,6 +178,39 @@ type HeartbeatRequest struct {
 	CPUPercent float64        `json:"cpu_percent"`
 	MemUsedMB  int            `json:"mem_used_mb"`
 	GPUs       []HeartbeatGPU `json:"gpus"`
+	VMs        []HeartbeatVM  `json:"vms,omitempty"`
+}
+
+// HeartbeatVM is the real runtime state/telemetry of one VM process on a node.
+type HeartbeatVM struct {
+	ID         string   `json:"id"`
+	Status     string   `json:"status"`
+	Mips       float64  `json:"mips"`
+	Steps      uint64   `json:"steps"`
+	PC         string   `json:"pc,omitempty"`
+	CPUPercent float64  `json:"cpu_percent,omitempty"`
+	Backend    string   `json:"backend,omitempty"`
+	Error      string   `json:"error,omitempty"`
+	Console    []string `json:"console,omitempty"`
+}
+
+// VMCommand is a lifecycle instruction queued by the coordinator for a node agent.
+type VMCommand struct {
+	ID       uint64 `json:"id"`
+	VMID     string `json:"vm_id"`
+	Action   string `json:"action"`
+	VCPUs    int    `json:"vcpus,omitempty"`
+	MemoryMB int    `json:"memory_mb,omitempty"`
+	DiskGB   int    `json:"disk_gb,omitempty"`
+	Image    string `json:"image,omitempty"`
+	MAC      string `json:"mac,omitempty"`
+	GPUID    string `json:"gpu_id,omitempty"`
+}
+
+// HeartbeatResponse is returned by the coordinator heartbeat endpoint.
+type HeartbeatResponse struct {
+	Node     Node        `json:"node"`
+	Commands []VMCommand `json:"commands"`
 }
 
 type CreateVMRequest struct {

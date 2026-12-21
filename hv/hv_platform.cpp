@@ -229,7 +229,8 @@ void HvVm::finish_stats(const char* label, uint64_t steps, double vcpu_ms, doubl
   fprintf(stderr,
           "\n%s: steps=%llu time_ms=%.2f mips=%.2f el=%u pc=0x%llx power_off=%d reset=%d "
           "undef=%llu last_undef=0x%08x@0x%llx sysreg_unknown=%llu last=0x%08x@0x%llx "
-          "exc=%llu last_esr=0x%08x@elr=0x%llx far=0x%llx wfi=%llu uart_bytes=%zu\n",
+          "exc=%llu last_esr=0x%08x@elr=0x%llx far=0x%llx wfi=%llu uart_bytes=%zu "
+          "uart_tx=%llu uart_host=%llu uart_out=%d\n",
           label, (unsigned long long)steps, vcpu_ms, mips, s.el,
           (unsigned long long)s.pc, m.power_off ? 1 : 0, m.reset_requested ? 1 : 0,
           (unsigned long long)s.undef_count, s.undef_inst,
@@ -237,7 +238,9 @@ void HvVm::finish_stats(const char* label, uint64_t steps, double vcpu_ms, doubl
           s.sysreg_unknown_last, (unsigned long long)s.sysreg_unknown_pc,
           (unsigned long long)s.exc_count, s.exc_last_esr,
           (unsigned long long)s.exc_last_elr, (unsigned long long)s.exc_last_far,
-          (unsigned long long)wfiCount, m.uart.log.size());
+          (unsigned long long)wfiCount, m.uart.log.size(),
+          (unsigned long long)m.uart.tx_bytes, (unsigned long long)m.uart.tx_host_bytes,
+          m.uart.output ? 1 : 0);
   (void)wall_ms;
 }
 

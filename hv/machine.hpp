@@ -71,7 +71,7 @@ struct Gic {
   uint32_t level[NWORDS] = {};
   uint8_t priority[MAX_IRQ] = {};
   uint8_t target[MAX_IRQ] = {};
-  uint32_t config[NWORDS / 4] = {}; // 2 bits per IRQ, 16 IRQs per word
+  	uint32_t config[MAX_IRQ / 16] = {}; // 2 bits per IRQ, 16 IRQs per word
 
   static uint32_t bit_of(unsigned irq) { return 1u << (irq & 31u); }
   bool enabled_bit(unsigned irq) const { return (enabled[irq >> 5] & bit_of(irq)) != 0; }
@@ -274,6 +274,8 @@ struct Gic {
 struct Pl011 {
   uint32_t ibrd = 0, fbrd = 0, lcr_h = 0, cr = 0, ifls = 0, imsc = 0;
   bool output = true;
+  uint64_t tx_bytes = 0;
+  uint64_t tx_host_bytes = 0;
   std::string log;
 
   uint32_t read(uint64_t off, unsigned size) {
@@ -299,10 +301,11 @@ struct Pl011 {
     switch (off) {
       case 0x00: {
         char c = (char)(val & 0xFF);
+        ++tx_bytes;
         if (log.size() < (1u << 20)) log.push_back(c);
         if (output) {
           ssize_t wr = ::write(1, &c, 1);
-          (void)wr;
+          if (wr == 1) ++tx_host_bytes;
         }
         return;
       }

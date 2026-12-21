@@ -50,10 +50,13 @@ func main() {
 	}
 
 	client := nodeagent.NewClient(coordinator, token)
+	runtime := nodeagent.NewRuntime(nodeagent.RuntimeConfigFromEnv())
+	defer runtime.Shutdown()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("nodeagent starting: node=%s coordinator=%s interval=%s", nodeID, coordinator, interval)
+	log.Printf("nodeagent starting: node=%s coordinator=%s interval=%s backend=%s bin=%s",
+		nodeID, coordinator, interval, nodeagent.RuntimeConfigFromEnv().Backend, nodeagent.RuntimeConfigFromEnv().Bin)
 
 	var registered bool
 	var lastSignature string
@@ -90,6 +93,7 @@ func main() {
 					CPUPercent: readCPUPercent(),
 					MemUsedMB:  readMemUsedMB(),
 					GPUs:       make([]model.HeartbeatGPU, 0, len(detected)),
+					VMs:        runtime.Reports(),
 				}
 				for _, gpu := range detected {
 					hb.GPUs = append(hb.GPUs, model.HeartbeatGPU{
@@ -99,9 +103,14 @@ func main() {
 						PowerW:         gpu.PowerW,
 					})
 				}
-				if err := client.Heartbeat(ctx, nodeID, hb); err != nil {
+				if resp, err := client.Heartbeat(ctx, nodeID, hb); err != nil {
 					log.Printf("heartbeat failed: %v", err)
 					registered = false
+				} else {
+					for _, cmd := range resp.Commands {
+						log.Printf("vm command: %s %s", cmd.Action, cmd.VMID)
+						runtime.Handle(cmd)
+					}
 				}
 			}
 		}

@@ -200,7 +200,9 @@ func (c *Client) Register(ctx context.Context, req model.RegisterNodeRequest) er
 	return c.do(ctx, http.MethodPost, "/api/nodes/register", req, nil)
 }
 
-// Heartbeat sends a liveness/metrics heartbeat for a node.
-func (c *Client) Heartbeat(ctx context.Context, nodeID string, hb model.HeartbeatRequest) error {
-	return c.do(ctx, http.MethodPost, "/api/nodes/"+nodeID+"/heartbeat", hb, nil)
+// Heartbeat sends a liveness/metrics/VM-report heartbeat and returns queued commands.
+func (c *Client) Heartbeat(ctx context.Context, nodeID string, hb model.HeartbeatRequest) (model.HeartbeatResponse, error) {
+	var resp model.HeartbeatResponse
+	err := c.do(ctx, http.MethodPost, "/api/nodes/"+nodeID+"/heartbeat", hb, &resp)
+	return resp, err
 }

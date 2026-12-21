@@ -125,7 +125,7 @@ function timeAgo(ts) {
 
 function statusLabel(status) {
   const map = {
-    running: 'läuft', stopped: 'gestoppt', paused: 'pausiert', error: 'Fehler',
+    running: 'läuft', stopped: 'gestoppt', starting: 'startet', stopping: 'stoppt', paused: 'pausiert', error: 'Fehler',
     online: 'online', offline: 'offline', ready: 'bereit', ok: 'ok', failed: 'fehlgeschlagen',
   };
   return map[status] || status || 'unbekannt';
@@ -526,6 +526,8 @@ function vmActionButtons(vm) {
     html += `<button class="btn small primary" data-action="vm-start" data-vm="${esc(vm.id)}" title="Start">${icon('play', 12)} Start</button>`;
   } else if (vm.status === 'paused') {
     html += `<button class="btn small" data-action="vm-stop" data-vm="${esc(vm.id)}" title="Stop">${icon('square', 12)} Stop</button>`;
+  } else if (vm.status === 'starting' || vm.status === 'stopping') {
+    html += `<button class="btn small danger" data-action="vm-kill" data-vm="${esc(vm.id)}" title="Kill">${icon('zap', 12)} Kill</button>`;
   }
   return html;
 }
@@ -778,9 +780,11 @@ function renderVM() {
     } else if (vm.status === 'paused') {
       actions.push(`<button class="btn" data-action="vm-stop" data-vm="${esc(vm.id)}">${icon('square', 13)} Stop</button>`);
       actions.push(`<button class="btn danger" data-action="vm-kill" data-vm="${esc(vm.id)}">${icon('zap', 13)} Kill</button>`);
+    } else if (vm.status === 'starting' || vm.status === 'stopping') {
+      actions.push(`<button class="btn danger" data-action="vm-kill" data-vm="${esc(vm.id)}">${icon('zap', 13)} Kill</button>`);
     }
     actions.push(`<button class="btn ghost" data-action="vm-edit" data-vm="${esc(vm.id)}">${icon('edit', 13)} Bearbeiten</button>`);
-    const deleteDisabled = vm.status === 'running' || vm.status === 'paused';
+    const deleteDisabled = vm.status === 'running' || vm.status === 'paused' || vm.status === 'starting' || vm.status === 'stopping';
     actions.push(`<button class="btn danger" data-action="vm-delete" data-vm="${esc(vm.id)}" ${deleteDisabled ? 'disabled title="VM zuerst stoppen"' : ''}>${icon('trash', 13)} Löschen</button>`);
   }
 
@@ -817,6 +821,8 @@ function renderVM() {
           ${tile('IP-Adresse', vm.ip || '–', vm.network || 'vmbr0', true)}
           ${tile('MAC', vm.mac || '–', 'virtio-net', true)}
           ${tile('Boots', `${vm.boot_count}`, `erstellt ${fmtDateTime(vm.created_at)}`)}
+          ${tile('Guest-Schritte', vm.steps ? fmtInt(vm.steps) : '–', `PC ${vm.pc || '–'}`)}
+          ${tile('Backend', vm.backend || (isDemo() ? 'simuliert' : '–'), 'gpuvm Laufzeit')}
           ${tile('Aktualisiert', timeAgo(vm.updated_at), fmtDateTime(vm.updated_at))}
         </div>
       </div>
@@ -830,7 +836,7 @@ function renderVM() {
           </div>
           <div class="card-body">
             <div class="console" id="vm-console">${consoleLines}</div>
-            <div class="field-help" style="margin-top:8px">${isDemo() ? 'Demo-Modus: simulierte Konsole. Die echte GPU-vCPU-Konsole (PL011/virtio-console) wird mit Phase 1–3 des Hypervisors angeschlossen.' : 'Serielle Konsole wird vom GPUVM-Hypervisor gestreamt.'}</div>
+            <div class="field-help" style="margin-top:8px">${isDemo() ? 'Demo-Modus: simulierte Konsole.' : 'Live-UART-Ausgabe (PL011) des gpuvm-Prozesses auf der Node.'}</div>
           </div>
         </div>
         <div class="card">

@@ -2256,6 +2256,9 @@ GPUVM_HD bool a64_step(A64State& s) {
       unsigned count = Q ? full_lanes : (full_lanes / 2u);
       unsigned half = count / 2u;
       uint64_t mask = ones(bits);
+      // Compute into temporaries first: rd may alias rn/rm, and the upper
+      // half is written while later pairs still need the original input.
+      uint64_t out_lo = 0, out_hi = 0;
       for (unsigned i = 0; i < half; ++i) {
         uint64_t a0 = vec_get_lane(s, rn, 2 * i, bits);
         uint64_t a1 = vec_get_lane(s, rn, 2 * i + 1, bits);
@@ -2286,10 +2289,15 @@ GPUVM_HD bool a64_step(A64State& s) {
             rb = (uint64_t)(u < v ? u : v) & mask;
           }
         }
-        vec_set_lane(s, rd, i, bits, ra);
-        vec_set_lane(s, rd, half + i, bits, rb);
+        unsigned off_a = i * bits;
+        if (off_a < 64u) out_lo |= (ra & mask) << off_a;
+        else out_hi |= (ra & mask) << (off_a - 64u);
+        unsigned off_b = (half + i) * bits;
+        if (off_b < 64u) out_lo |= (rb & mask) << off_b;
+        else out_hi |= (rb & mask) << (off_b - 64u);
       }
-      if (!Q) s.vhi[rd] = 0;
+      s.vlo[rd] = out_lo;
+      s.vhi[rd] = Q ? out_hi : 0;
       return true;
     }
 

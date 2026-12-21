@@ -121,6 +121,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "gpuvm-sys: --ram-mb too small\n");
     return 2;
   }
+  if (opt.maxSteps == 0) opt.maxSteps = ~0ULL; // 0 = unlimited
 
   // Canonical guest RAM: pinned, device-mapped host RAM (zero-copy / UVA).
   uint8_t* hostRam = nullptr;
@@ -144,6 +145,8 @@ int main(int argc, char** argv) {
   bool stop = false;
   double kernelMs = 0.0;
   auto wallStart = std::chrono::steady_clock::now();
+  auto lastTelemetry = wallStart;
+  uint64_t lastTelemetrySteps = 0;
   vm.tick_events(0);
 
   while (!stop && !vm.m.power_off && !vm.m.reset_requested && totalSteps < opt.maxSteps) {
@@ -176,6 +179,19 @@ int main(int argc, char** argv) {
     vm.s.ram = hostRam;
     totalSteps += ran;
     if (ran == 0) break;
+
+    auto nowWall = std::chrono::steady_clock::now();
+    if (nowWall - lastTelemetry >= std::chrono::seconds(1)) {
+      double dt = std::chrono::duration<double>(nowWall - lastTelemetry).count();
+      double mips = dt > 0 ? ((double)(totalSteps - lastTelemetrySteps) / dt) / 1e6 : 0.0;
+      fprintf(stderr,
+              "gpuvm-sys: telemetry steps=%llu mips=%.2f pc=0x%llx el=%u exc=%llu undef=%llu uart=%zu\n",
+              (unsigned long long)totalSteps, mips, (unsigned long long)vm.s.pc, vm.s.el,
+              (unsigned long long)vm.s.exc_count, (unsigned long long)vm.s.undef_count,
+              vm.m.uart.log.size());
+      lastTelemetry = nowWall;
+      lastTelemetrySteps = totalSteps;
+    }
 
     if (vm.s.trap == gpuvm::TRAP_NONE) {
       // Slice budget exhausted without a trap: service timers/devices/IRQ.

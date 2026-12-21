@@ -70,6 +70,9 @@ type Store struct {
 	rng         *rand.Rand
 	stopCh      chan struct{}
 	stopOnce    sync.Once
+	// pending VM lifecycle commands per node (delivered via heartbeat)
+	commands      map[string][]model.VMCommand
+	nextCommandID uint64
 }
 
 // StoreConfig controls store behaviour. DemoMode is an explicit opt-in:
@@ -143,6 +146,7 @@ func NewStore(cfg StoreConfig) (*Store, error) {
 		startedAt:   now,
 		rng:         rand.New(rand.NewSource(now.UnixNano())),
 		stopCh:      make(chan struct{}),
+		commands:    map[string][]model.VMCommand{},
 	}
 
 	loaded := false
@@ -741,11 +745,9 @@ func (s *Store) vmIPLocked(id string) string {
 }
 
 // CreateVM validates placement (node online, one GPU, cores/VRAM limits) and stores a stopped VM.
+// In real mode the VM is a description only: it is executed by the node agent on the
+// selected host/GPU, which reports real state and telemetry via heartbeats.
 func (s *Store) CreateVM(req model.CreateVMRequest) (model.VM, error) {
-	if !s.demoMode {
-		return model.VM{}, opErr(http.StatusNotImplemented, CodeRuntimeNotConnected,
-			"hypervisor runtime is not connected: VM lifecycle requires a real GPUVM runtime (demo mode is disabled)")
-	}
 	if err := validateVMInput(req); err != nil {
 		return model.VM{}, err
 	}
@@ -798,6 +800,9 @@ func (s *Store) CreateVM(req model.CreateVMRequest) (model.VM, error) {
 		fmt.Sprintf("[gpuvm] VM %s created (stopped) - pinned to GPU %s (%s)", vm.ID, vm.GPUID, gpuName),
 		fmt.Sprintf("[gpuvm] max vCPUs for this VM is bounded by the GPU core count"),
 	)
+	if !s.demoMode {
+		vm.Console = []string{}
+	}
 	s.vms[id] = vm
 	s.addEventAtLocked(now, model.EventLevelInfo, "vm.create", model.EventStatusOK,
 		fmt.Sprintf("VM %q created on %s / %s (%d vCPUs, %d MB RAM, %d MB VRAM)",
@@ -810,10 +815,6 @@ func (s *Store) CreateVM(req model.CreateVMRequest) (model.VM, error) {
 
 // UpdateVM edits a VM. Placement fields can only change while the VM is stopped.
 func (s *Store) UpdateVM(id string, req model.CreateVMRequest) (model.VM, error) {
-	if !s.demoMode {
-		return model.VM{}, opErr(http.StatusNotImplemented, CodeRuntimeNotConnected,
-			"hypervisor runtime is not connected: VM lifecycle requires a real GPUVM runtime (demo mode is disabled)")
-	}
 	if err := validateVMInput(req); err != nil {
 		return model.VM{}, err
 	}
@@ -852,8 +853,10 @@ func (s *Store) UpdateVM(id string, req model.CreateVMRequest) (model.VM, error)
 	}
 	vm.Description = strings.TrimSpace(req.Description)
 	vm.UpdatedAt = now
-	s.appendConsoleLocked(vm, now,
-		fmt.Sprintf("[gpuvm] VM configuration updated (GPU %s, %d vCPUs, %d MB RAM)", vm.GPUID, vm.VCPUs, vm.MemoryMB))
+	if s.demoMode {
+		s.appendConsoleLocked(vm, now,
+			fmt.Sprintf("[gpuvm] VM configuration updated (GPU %s, %d vCPUs, %d MB RAM)", vm.GPUID, vm.VCPUs, vm.MemoryMB))
+	}
 	s.addEventAtLocked(now, model.EventLevelInfo, "vm.update", model.EventStatusOK,
 		fmt.Sprintf("VM %q updated (%d vCPUs, GPU %s)", vm.Name, vm.VCPUs, vm.GPUID),
 		vm.NodeID, vm.GPUID, vm.ID)
@@ -862,12 +865,10 @@ func (s *Store) UpdateVM(id string, req model.CreateVMRequest) (model.VM, error)
 	return cloneVM(vm), nil
 }
 
-// ActionVM performs start, stop, reboot or kill.
+// ActionVM performs start, stop, reboot or kill. In real mode the action is
+// validated against the placement invariants and queued for the node agent,
+// which starts/stops the actual gpuvm process and reports real state back.
 func (s *Store) ActionVM(id, action string) (model.VM, error) {
-	if !s.demoMode {
-		return model.VM{}, opErr(http.StatusNotImplemented, CodeRuntimeNotConnected,
-			"hypervisor runtime is not connected: VM lifecycle requires a real GPUVM runtime (demo mode is disabled)")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -905,6 +906,34 @@ func (s *Store) ActionVM(id, action string) (model.VM, error) {
 				break
 			}
 		}
+	}
+
+	if !s.demoMode {
+		// Real runtime path: queue the command for the node agent and mark the
+		// VM as transitioning. No synthetic metrics/console are written.
+		var nextStatus string
+		switch action {
+		case "start":
+			nextStatus = model.VMStatusStarting
+		case "stop", "kill":
+			nextStatus = model.VMStatusStopping
+		case "reboot":
+			nextStatus = model.VMStatusStarting
+		}
+		vm.Status = nextStatus
+		vm.Error = ""
+		vm.UpdatedAt = now
+		cmd := model.VMCommand{ID: s.nextCommandID + 1, VMID: vm.ID, Action: action,
+			VCPUs: vm.VCPUs, MemoryMB: vm.MemoryMB, DiskGB: vm.DiskGB,
+			Image: vm.Image, MAC: vm.MAC, GPUID: vm.GPUID}
+		s.nextCommandID = cmd.ID
+		s.commands[vm.NodeID] = append(s.commands[vm.NodeID], cmd)
+		s.addEventAtLocked(now, model.EventLevelInfo, "vm."+action, model.EventStatusOK,
+			fmt.Sprintf("VM %q %s requested on %s / %s (GPU %s)", vm.Name, action, vm.NodeID, nodeName, gpuName),
+			vm.NodeID, vm.GPUID, vm.ID)
+		s.recomputeLocked()
+		s.persistLocked()
+		return cloneVM(vm), nil
 	}
 
 	switch action {
@@ -957,10 +986,6 @@ func (s *Store) ActionVM(id, action string) (model.VM, error) {
 }
 
 func (s *Store) DeleteVM(id string) error {
-	if !s.demoMode {
-		return opErr(http.StatusNotImplemented, CodeRuntimeNotConnected,
-			"hypervisor runtime is not connected: VM lifecycle requires a real GPUVM runtime (demo mode is disabled)")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -968,7 +993,8 @@ func (s *Store) DeleteVM(id string) error {
 	if !ok {
 		return opErr(http.StatusNotFound, CodeNotFound, "VM %q not found", id)
 	}
-	if vm.Status == model.VMStatusRunning || vm.Status == model.VMStatusPaused {
+	if vm.Status == model.VMStatusRunning || vm.Status == model.VMStatusPaused ||
+		vm.Status == model.VMStatusStarting || vm.Status == model.VMStatusStopping {
 		return opErr(http.StatusConflict, CodeConflict, "VM %q must be stopped before deletion", vm.Name)
 	}
 	delete(s.vms, id)
@@ -1120,12 +1146,19 @@ func (s *Store) RegisterNode(req model.RegisterNodeRequest) (model.Node, error) 
 
 // HeartbeatNode refreshes a node's liveness and hardware metrics.
 func (s *Store) HeartbeatNode(id string, hb model.HeartbeatRequest) (model.Node, error) {
+	node, _, err := s.HeartbeatNodeFull(id, hb)
+	return node, err
+}
+
+// HeartbeatNodeFull refreshes node liveness/metrics, applies real VM runtime
+// reports from the node agent and returns queued VM lifecycle commands.
+func (s *Store) HeartbeatNodeFull(id string, hb model.HeartbeatRequest) (model.Node, []model.VMCommand, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	n, ok := s.nodes[id]
 	if !ok {
-		return model.Node{}, opErr(http.StatusNotFound, CodeNotFound, "node %q not found", id)
+		return model.Node{}, nil, opErr(http.StatusNotFound, CodeNotFound, "node %q not found", id)
 	}
 	now := time.Now().UTC()
 	wasOffline := n.Status == model.NodeStatusOffline
@@ -1148,10 +1181,76 @@ func (s *Store) HeartbeatNode(id string, hb model.HeartbeatRequest) (model.Node,
 	if wasOffline {
 		s.addEventAtLocked(now, model.EventLevelInfo, "node.online", model.EventStatusOK,
 			fmt.Sprintf("Node %s is online again", n.Name), n.ID, "", "")
-		s.persistLocked()
 	}
+	// Apply real VM state/telemetry reported by the node agent.
+	for _, rep := range hb.VMs {
+		vm, ok := s.vms[rep.ID]
+		if !ok || vm.NodeID != id {
+			continue
+		}
+		oldStatus := vm.Status
+		status := strings.TrimSpace(rep.Status)
+		switch status {
+		case model.VMStatusRunning, model.VMStatusStopped, model.VMStatusPaused, model.VMStatusError:
+		default:
+			status = oldStatus
+		}
+		if status != "" {
+			vm.Status = status
+		}
+		if rep.Mips >= 0 {
+			vm.ThroughputMips = rep.Mips
+		}
+		vm.Steps = rep.Steps
+		if rep.PC != "" {
+			vm.PC = rep.PC
+		}
+		if rep.Backend != "" {
+			vm.Backend = rep.Backend
+		}
+		if rep.CPUPercent > 0 {
+			vm.CPUPercent = clamp(rep.CPUPercent, 0, 100)
+		}
+		if rep.Error != "" {
+			vm.Error = rep.Error
+		} else if vm.Status == model.VMStatusRunning {
+			vm.Error = ""
+		}
+		for _, line := range rep.Console {
+			vm.Console = append(vm.Console, line)
+		}
+		if len(vm.Console) > 400 {
+			vm.Console = vm.Console[len(vm.Console)-400:]
+		}
+		vm.UpdatedAt = now
+		if vm.Status != oldStatus {
+			switch vm.Status {
+			case model.VMStatusRunning:
+				if oldStatus != model.VMStatusRunning {
+					vm.BootCount++
+				}
+				s.addEventAtLocked(now, model.EventLevelInfo, "vm.running", model.EventStatusOK,
+					fmt.Sprintf("VM %q is running on %s (%.2f MIPS)", vm.Name, id, vm.ThroughputMips),
+					vm.NodeID, vm.GPUID, vm.ID)
+			case model.VMStatusStopped:
+				vm.ThroughputMips = 0
+				vm.CPUPercent = 0
+				s.addEventAtLocked(now, model.EventLevelInfo, "vm.stopped", model.EventStatusOK,
+					fmt.Sprintf("VM %q stopped", vm.Name), vm.NodeID, vm.GPUID, vm.ID)
+			case model.VMStatusError:
+				vm.ThroughputMips = 0
+				vm.CPUPercent = 0
+				s.addEventAtLocked(now, model.EventLevelError, "vm.error", model.EventStatusFailed,
+					fmt.Sprintf("VM %q failed on %s: %s", vm.Name, id, vm.Error),
+					vm.NodeID, vm.GPUID, vm.ID)
+			}
+		}
+	}
+	cmds := s.commands[id]
+	delete(s.commands, id)
 	s.recomputeLocked()
-	return cloneNode(n), nil
+	s.persistLocked()
+	return cloneNode(n), cmds, nil
 }
 
 // SimulateNode creates a simulated node with 1..8 GPUs and keeps it alive via simulator.

@@ -289,11 +289,14 @@ func (c *APIController) NodeHeartbeat(ctx http.Context) http.Response {
 			return c.bindError(ctx, err)
 		}
 	}
-	node, err := c.store.HeartbeatNode(ctx.Request().Route("id"), hb)
+	node, cmds, err := c.store.HeartbeatNodeFull(ctx.Request().Route("id"), hb)
 	if err != nil {
 		return c.writeError(ctx, err)
 	}
-	return c.ok(ctx, node)
+	if cmds == nil {
+		cmds = []model.VMCommand{}
+	}
+	return c.ok(ctx, model.HeartbeatResponse{Node: node, Commands: cmds})
 }
 
 func (c *APIController) NodeSimulate(ctx http.Context) http.Response {

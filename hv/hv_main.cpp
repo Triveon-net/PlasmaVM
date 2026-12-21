@@ -80,6 +80,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "hv: --ram-mb too small\n");
     return 2;
   }
+  if (opt.maxSteps == 0) opt.maxSteps = ~0ULL; // 0 = unlimited
 
   int rc = vm.init();
   if (rc != 0) return rc;
@@ -90,11 +91,27 @@ int main(int argc, char** argv) {
   uint64_t steps = 0;
   uint64_t lastUndefCount = 0;
   uint64_t lastExcCount = 0;
+  uint64_t lastTelemetryNs = t0;
+  uint64_t lastTelemetrySteps = 0;
   bool stop = false;
   bool trace = opt.trace;
 
   while (!stop && !m.power_off && !m.reset_requested && steps < opt.maxSteps) {
-    if ((steps & 0x3FFu) == 0) vm.tick_events(steps);
+    if ((steps & 0x3FFu) == 0) {
+      vm.tick_events(steps);
+      uint64_t now = hv_now_ns();
+      if (now - lastTelemetryNs >= 1000000000ULL) {
+        double dt = (double)(now - lastTelemetryNs) / 1e9;
+        double mips = dt > 0 ? ((double)(steps - lastTelemetrySteps) / dt) / 1e6 : 0.0;
+        fprintf(stderr,
+                "hv: telemetry steps=%llu mips=%.2f pc=0x%llx el=%u exc=%llu undef=%llu uart=%zu\n",
+                (unsigned long long)steps, mips, (unsigned long long)s.pc, s.el,
+                (unsigned long long)s.exc_count, (unsigned long long)s.undef_count,
+                m.uart.log.size());
+        lastTelemetryNs = now;
+        lastTelemetrySteps = steps;
+      }
+    }
     uint64_t excBefore = s.exc_count;
     if (trace && steps < 200) {
       fprintf(stderr, "[hv %llu] pc=0x%llx el=%u sp=0x%llx trap=%u\n",

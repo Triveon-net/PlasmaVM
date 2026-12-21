@@ -496,11 +496,17 @@ func TestRealModeHasNoFakeData(t *testing.T) {
 	// No simulated nodes / fake VM lifecycles in real mode.
 	_, err := st.SimulateNode(model.SimulateNodeRequest{Name: "fake", GPUModel: "rtx4090", GPUCount: 1})
 	wantOpStatus(t, err, http.StatusForbidden)
-	_, err = st.CreateVM(model.CreateVMRequest{Name: "fake", NodeID: "node-1", GPUID: "node-1-gpu0", VCPUs: 1, MemoryMB: 1024, VramMB: 512})
-	wantOpStatus(t, err, http.StatusNotImplemented)
-	wantOpStatus(t, st.DeleteVM("vm-101"), http.StatusNotImplemented)
+	// Real mode has no runtime data before a node agent registers: VMs cannot
+	// be placed and no fake transitions/metrics are invented.
+	if _, err := st.CreateVM(model.CreateVMRequest{Name: "fake", NodeID: "node-1", GPUID: "node-1-gpu0", VCPUs: 1, MemoryMB: 1024, VramMB: 512}); err == nil {
+		t.Fatal("CreateVM without a registered node must fail")
+	}
+	wantOpStatus(t, st.DeleteVM("vm-101"), http.StatusNotFound)
 	_, err = st.ActionVM("vm-101", "start")
-	wantOpStatus(t, err, http.StatusNotImplemented)
+	wantOpStatus(t, err, http.StatusNotFound)
+	if state := st.State(); len(state.VMs) != 0 {
+		t.Fatalf("failed VM operations must not create state: %+v", state.VMs)
+	}
 
 	// Real node-agent registration and heartbeats are the only data source.
 	node, err := st.RegisterNode(model.RegisterNodeRequest{
@@ -586,5 +592,79 @@ func TestClusterAuthHelpers(t *testing.T) {
 	}
 	if !CanWrite(RoleAdmin) || !CanWrite(RoleOperator) || CanWrite(RoleViewer) {
 		t.Fatal("role write capability mismatch")
+	}
+}
+
+func TestRealModeVMRuntimeLifecycle(t *testing.T) {
+	st := newStoreWithConfig(t, StoreConfig{DemoMode: false})
+	_, err := st.RegisterNode(model.RegisterNodeRequest{
+		ID: "node-real", Name: "real-gpu-host", Address: "10.20.0.5", MemTotalMB: 65536,
+		GPUs: []model.RegisterGPURequest{{
+			Index: 0, Name: "NVIDIA GeForce RTX 2060", PCIBus: "0000:01:00.0",
+			ComputeCapability: "7.5", SMCount: 30, Cores: 1920, VramTotalMB: 6144,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+	if _, err := st.HeartbeatNode("node-real", model.HeartbeatRequest{}); err != nil {
+		t.Fatalf("HeartbeatNode online: %v", err)
+	}
+	vm, err := st.CreateVM(model.CreateVMRequest{
+		Name: "ubuntu", NodeID: "node-real", GPUID: "node-real-gpu0",
+		VCPUs: 1, MemoryMB: 512, VramMB: 512, DiskGB: 10, Image: "test.ext4",
+	})
+	if err != nil {
+		t.Fatalf("CreateVM real: %v", err)
+	}
+	if vm.Status != model.VMStatusStopped || len(vm.Console) != 0 || vm.ThroughputMips != 0 {
+		t.Fatalf("new real VM must be stopped with no fake values: %+v", vm)
+	}
+	started, err := st.ActionVM(vm.ID, "start")
+	if err != nil {
+		t.Fatalf("ActionVM start: %v", err)
+	}
+	if started.Status != model.VMStatusStarting {
+		t.Fatalf("start status = %q, want starting", started.Status)
+	}
+	// Next heartbeat carries the start command to the node agent.
+	_, cmds, err := st.HeartbeatNodeFull("node-real", model.HeartbeatRequest{VMs: []model.HeartbeatVM{{ID: vm.ID, Status: model.VMStatusStopped, Mips: 0}}})
+	if err != nil {
+		t.Fatalf("HeartbeatNodeFull: %v", err)
+	}
+	if len(cmds) != 1 || cmds[0].Action != "start" || cmds[0].VMID != vm.ID {
+		t.Fatalf("expected start command, got %+v", cmds)
+	}
+	// The agent reports real telemetry + console from the gpuvm process.
+	_, _, err = st.HeartbeatNodeFull("node-real", model.HeartbeatRequest{
+		VMs: []model.HeartbeatVM{{
+			ID: vm.ID, Status: model.VMStatusRunning, Mips: 3.25, Steps: 123456,
+			PC: "0xffff800008000000", Backend: "cpu",
+			Console: []string{"[    0.000000] Booting Linux", "login:"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("HeartbeatNodeFull report: %v", err)
+	}
+	state := st.State()
+	if len(state.VMs) != 1 {
+		t.Fatalf("expected 1 VM, got %d", len(state.VMs))
+	}
+	got := state.VMs[0]
+	if got.Status != model.VMStatusRunning || got.ThroughputMips != 3.25 || got.Steps != 123456 ||
+		got.PC != "0xffff800008000000" || got.Backend != "cpu" || len(got.Console) != 2 {
+		t.Fatalf("real VM telemetry/console not stored: %+v", got)
+	}
+	if _, err := st.ActionVM(vm.ID, "stop"); err != nil {
+		t.Fatalf("ActionVM stop: %v", err)
+	}
+	_, _, err = st.HeartbeatNodeFull("node-real", model.HeartbeatRequest{
+		VMs: []model.HeartbeatVM{{ID: vm.ID, Status: model.VMStatusStopped, Mips: 0}},
+	})
+	if err != nil {
+		t.Fatalf("HeartbeatNodeFull stopped: %v", err)
+	}
+	if err := st.DeleteVM(vm.ID); err != nil {
+		t.Fatalf("DeleteVM after stop: %v", err)
 	}
 }
