@@ -3,7 +3,6 @@ package middleware
 import (
 	"crypto/subtle"
 	nethttp "net/http"
-	"os"
 	"strings"
 
 	"github.com/goravel/framework/contracts/http"
@@ -49,7 +48,7 @@ type ClusterTokenMiddleware struct {
 
 func NewClusterTokenMiddleware(token string) *ClusterTokenMiddleware {
 	if strings.TrimSpace(token) == "" {
-		token = strings.TrimSpace(os.Getenv("CLUSTER_TOKEN"))
+		token = services.Env("CLUSTER_TOKEN", "")
 	}
 	if token == "" {
 		token = "gpuvm-dev-token"

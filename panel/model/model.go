@@ -108,6 +108,7 @@ type ClusterInfo struct {
 	Name           string    `json:"name"`
 	Version        string    `json:"version"`
 	Mode           string    `json:"mode"`
+	DemoMode       bool      `json:"demo_mode"`
 	Time           time.Time `json:"time"`
 	UptimeSec      uint64    `json:"uptime_sec"`
 	ThroughputMips float64   `json:"throughput_mips"`

@@ -20,9 +20,11 @@ import (
 )
 
 const (
-	CodeNotFound     = "not_found"
-	CodeConflict     = "conflict"
-	CodeInvalidInput = "invalid_input"
+	CodeNotFound            = "not_found"
+	CodeConflict            = "conflict"
+	CodeInvalidInput        = "invalid_input"
+	CodeDemoModeDisabled    = "demo_mode_disabled"
+	CodeRuntimeNotConnected = "runtime_not_connected"
 )
 
 // OpError is a service-layer error carrying an HTTP status and machine code.
@@ -42,6 +44,7 @@ var nodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 type persistedState struct {
 	ClusterName string        `json:"cluster_name"`
+	DemoMode    bool          `json:"demo_mode"`
 	Nodes       []model.Node  `json:"nodes"`
 	VMs         []model.VM    `json:"vms"`
 	Events      []model.Event `json:"events"`
@@ -55,6 +58,7 @@ type persistedState struct {
 type Store struct {
 	mu          sync.RWMutex
 	path        string
+	demoMode    bool
 	nodes       map[string]*model.Node
 	vms         map[string]*model.VM
 	events      []model.Event
@@ -68,34 +72,68 @@ type Store struct {
 	stopOnce    sync.Once
 }
 
+// StoreConfig controls store behaviour. DemoMode is an explicit opt-in:
+// only in demo mode are seed data, simulated nodes, synthetic metrics and
+// simulated VM lifecycles allowed. Real mode must only ever contain values
+// reported by node agents / the hypervisor runtime.
+type StoreConfig struct {
+	Path           string
+	DemoMode       bool
+	StartSimulator bool
+}
+
+func envBool(key string, fallback bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(envLookup(key)))
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
+}
+
 var (
 	defaultStoreOnce sync.Once
 	defaultStore     *Store
 )
 
 // DefaultStore returns the process-wide store used by the web controllers.
+// Demo mode is opt-in via PANEL_DEMO_MODE (default: false). Real mode uses a
+// separate default state file so demo data can never leak into production.
 func DefaultStore() *Store {
 	defaultStoreOnce.Do(func() {
+		demo := envBool("PANEL_DEMO_MODE", false)
 		path := os.Getenv("PANEL_STATE_PATH")
 		if strings.TrimSpace(path) == "" {
-			path = filepath.Join("storage", "panel_state.json")
+			name := "panel_state.json"
+			if demo {
+				name = "panel_demo_state.json"
+			}
+			path = filepath.Join("storage", name)
 		}
-		st, err := NewStore(path, true)
+		cfg := StoreConfig{Path: path, DemoMode: demo, StartSimulator: true}
+		st, err := NewStore(cfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "gpuvm: could not load state %q (%v); using in-memory state\n", path, err)
-			st, _ = NewStore("", true)
+			cfg.Path = ""
+			st, _ = NewStore(cfg)
 		}
 		defaultStore = st
 	})
 	return defaultStore
 }
 
-// NewStore loads state from path (or seeds demo state if missing) and
-// optionally starts the simulated node agent loop.
-func NewStore(path string, startSimulator bool) (*Store, error) {
+// NewStore loads state from cfg.Path. In demo mode it seeds demo state when the
+// file is missing and starts the simulator; in real mode it starts empty and
+// only real node-agent/hypervisor data is accepted. Demo and real state files
+// are never mixed.
+func NewStore(cfg StoreConfig) (*Store, error) {
 	now := time.Now().UTC()
 	s := &Store{
-		path:        path,
+		path:        cfg.Path,
+		demoMode:    cfg.DemoMode,
 		nodes:       map[string]*model.Node{},
 		vms:         map[string]*model.VM{},
 		nextVMID:    101,
@@ -108,49 +146,56 @@ func NewStore(path string, startSimulator bool) (*Store, error) {
 	}
 
 	loaded := false
-	if path != "" {
-		if raw, err := os.ReadFile(path); err == nil {
+	if cfg.Path != "" {
+		if raw, err := os.ReadFile(cfg.Path); err == nil {
 			var p persistedState
 			if err := json.Unmarshal(raw, &p); err != nil {
 				return nil, fmt.Errorf("parse persisted state: %w", err)
 			}
-			if p.ClusterName != "" {
-				s.clusterName = p.ClusterName
-			}
-			for i := range p.Nodes {
-				n := p.Nodes[i]
-				if n.GPUs == nil {
-					n.GPUs = []model.GPU{}
+			// Never load demo state into real mode or vice versa.
+			if p.DemoMode != cfg.DemoMode {
+				loaded = false
+			} else {
+				if p.ClusterName != "" {
+					s.clusterName = p.ClusterName
 				}
-				s.nodes[n.ID] = &n
-			}
-			for i := range p.VMs {
-				v := p.VMs[i]
-				if v.Console == nil {
-					v.Console = []string{}
+				for i := range p.Nodes {
+					n := p.Nodes[i]
+					if n.GPUs == nil {
+						n.GPUs = []model.GPU{}
+					}
+					s.nodes[n.ID] = &n
 				}
-				s.vms[v.ID] = &v
+				for i := range p.VMs {
+					v := p.VMs[i]
+					if v.Console == nil {
+						v.Console = []string{}
+					}
+					s.vms[v.ID] = &v
+				}
+				s.events = p.Events
+				s.nextVMID = p.NextVMID
+				s.nextEventID = p.NextEventID
+				s.nextNodeID = p.NextNodeID
+				loaded = true
 			}
-			s.events = p.Events
-			s.nextVMID = p.NextVMID
-			s.nextEventID = p.NextEventID
-			s.nextNodeID = p.NextNodeID
-			loaded = true
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("read persisted state: %w", err)
 		}
 	}
 
 	s.mu.Lock()
-	if !loaded {
+	if !loaded && cfg.DemoMode {
 		s.seedLocked(now)
-	} else {
+	} else if loaded {
 		s.recoverCountersLocked()
+		s.recomputeLocked()
+	} else {
 		s.recomputeLocked()
 	}
 	s.mu.Unlock()
 
-	if startSimulator {
+	if cfg.StartSimulator {
 		go s.runSimulator()
 	}
 	return s, nil
@@ -347,6 +392,7 @@ func (s *Store) tickSimulation(now time.Time) {
 	persistNeeded := false
 	for _, n := range s.nodes {
 		if !n.Simulated {
+			// Real nodes are marked offline when heartbeats stop (both modes).
 			if n.Status == model.NodeStatusOnline && now.Sub(n.LastSeen) > 15*time.Second {
 				n.Status = model.NodeStatusOffline
 				n.CPUPercent = 0
@@ -359,7 +405,8 @@ func (s *Store) tickSimulation(now time.Time) {
 			}
 			continue
 		}
-		if n.Status != model.NodeStatusOnline {
+		// Simulated nodes and synthetic metrics exist only in explicit demo mode.
+		if !s.demoMode || n.Status != model.NodeStatusOnline {
 			continue
 		}
 
@@ -455,7 +502,8 @@ func (s *Store) recomputeLocked() {
 		if vm.Status != model.VMStatusRunning {
 			vm.ThroughputMips = 0
 			vm.CPUPercent = 0
-		} else if vm.ThroughputMips <= 0 {
+		} else if s.demoMode && vm.ThroughputMips <= 0 {
+			// Never synthesise VM metrics in real mode; they must come from the hypervisor.
 			vm.ThroughputMips = float64(vm.VCPUs) * 1.2
 			vm.CPUPercent = 70
 		}
@@ -541,7 +589,9 @@ func (s *Store) State() model.State {
 		case model.VMStatusRunning:
 			ov.VMsRunning++
 			throughput += vm.ThroughputMips
-			exitRate += float64(vm.VCPUs) * 37.5
+			if s.demoMode {
+				exitRate += float64(vm.VCPUs) * 37.5
+			}
 		case model.VMStatusStopped:
 			ov.VMsStopped++
 		case model.VMStatusPaused:
@@ -560,6 +610,7 @@ func (s *Store) State() model.State {
 			Name:           s.clusterName,
 			Version:        "0.1.0-dev",
 			Mode:           "coordinator",
+			DemoMode:       s.demoMode,
 			Time:           now,
 			UptimeSec:      uint64(time.Since(s.startedAt).Seconds()),
 			ThroughputMips: throughput,
@@ -612,6 +663,7 @@ func (s *Store) persistLocked() {
 	}
 	p := persistedState{
 		ClusterName: s.clusterName,
+		DemoMode:    s.demoMode,
 		Nodes:       make([]model.Node, 0, len(s.nodes)),
 		VMs:         make([]model.VM, 0, len(s.vms)),
 		Events:      append([]model.Event{}, s.events...),
@@ -690,6 +742,10 @@ func (s *Store) vmIPLocked(id string) string {
 
 // CreateVM validates placement (node online, one GPU, cores/VRAM limits) and stores a stopped VM.
 func (s *Store) CreateVM(req model.CreateVMRequest) (model.VM, error) {
+	if !s.demoMode {
+		return model.VM{}, opErr(http.StatusNotImplemented, CodeRuntimeNotConnected,
+			"hypervisor runtime is not connected: VM lifecycle requires a real GPUVM runtime (demo mode is disabled)")
+	}
 	if err := validateVMInput(req); err != nil {
 		return model.VM{}, err
 	}
@@ -754,6 +810,10 @@ func (s *Store) CreateVM(req model.CreateVMRequest) (model.VM, error) {
 
 // UpdateVM edits a VM. Placement fields can only change while the VM is stopped.
 func (s *Store) UpdateVM(id string, req model.CreateVMRequest) (model.VM, error) {
+	if !s.demoMode {
+		return model.VM{}, opErr(http.StatusNotImplemented, CodeRuntimeNotConnected,
+			"hypervisor runtime is not connected: VM lifecycle requires a real GPUVM runtime (demo mode is disabled)")
+	}
 	if err := validateVMInput(req); err != nil {
 		return model.VM{}, err
 	}
@@ -804,6 +864,10 @@ func (s *Store) UpdateVM(id string, req model.CreateVMRequest) (model.VM, error)
 
 // ActionVM performs start, stop, reboot or kill.
 func (s *Store) ActionVM(id, action string) (model.VM, error) {
+	if !s.demoMode {
+		return model.VM{}, opErr(http.StatusNotImplemented, CodeRuntimeNotConnected,
+			"hypervisor runtime is not connected: VM lifecycle requires a real GPUVM runtime (demo mode is disabled)")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -893,6 +957,10 @@ func (s *Store) ActionVM(id, action string) (model.VM, error) {
 }
 
 func (s *Store) DeleteVM(id string) error {
+	if !s.demoMode {
+		return opErr(http.StatusNotImplemented, CodeRuntimeNotConnected,
+			"hypervisor runtime is not connected: VM lifecycle requires a real GPUVM runtime (demo mode is disabled)")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -1087,7 +1155,12 @@ func (s *Store) HeartbeatNode(id string, hb model.HeartbeatRequest) (model.Node,
 }
 
 // SimulateNode creates a simulated node with 1..8 GPUs and keeps it alive via simulator.
+// It is only available in explicit demo mode; real mode accepts node agents only.
 func (s *Store) SimulateNode(req model.SimulateNodeRequest) (model.Node, error) {
+	if !s.demoMode {
+		return model.Node{}, opErr(http.StatusForbidden, CodeDemoModeDisabled,
+			"demo mode is disabled: simulated nodes are only available with PANEL_DEMO_MODE=true")
+	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		return model.Node{}, opErr(http.StatusUnprocessableEntity, CodeInvalidInput, "name is required")

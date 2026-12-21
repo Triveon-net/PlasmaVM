@@ -11,14 +11,19 @@ import (
 	"github.com/gpuvm/gpuvm/panel/scheduler"
 )
 
-func newTestStore(t *testing.T, path string) *Store {
+func newStoreWithConfig(t *testing.T, cfg StoreConfig) *Store {
 	t.Helper()
-	st, err := NewStore(path, false)
+	st, err := NewStore(cfg)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
 	t.Cleanup(st.Close)
 	return st
+}
+
+func newTestStore(t *testing.T, path string) *Store {
+	t.Helper()
+	return newStoreWithConfig(t, StoreConfig{Path: path, DemoMode: true})
 }
 
 func wantSchedCode(t *testing.T, err error, code string) {
@@ -424,7 +429,7 @@ func TestPersistenceRoundtrip(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "panel_state.json")
 
-	st, err := NewStore(path, false)
+	st, err := NewStore(StoreConfig{Path: path, DemoMode: true})
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -440,7 +445,7 @@ func TestPersistenceRoundtrip(t *testing.T) {
 	}
 	st.Close()
 
-	reloaded, err := NewStore(path, false)
+	reloaded, err := NewStore(StoreConfig{Path: path, DemoMode: true})
 	if err != nil {
 		t.Fatalf("reload NewStore: %v", err)
 	}
@@ -472,6 +477,98 @@ func TestPersistenceRoundtrip(t *testing.T) {
 	}
 	if next.ID != "vm-106" {
 		t.Fatalf("next VM id = %s, want vm-106", next.ID)
+	}
+}
+
+func TestRealModeHasNoFakeData(t *testing.T) {
+	st := newStoreWithConfig(t, StoreConfig{DemoMode: false})
+	state := st.State()
+	if state.Cluster.DemoMode {
+		t.Fatal("real mode must report demo_mode=false")
+	}
+	if len(state.Nodes) != 0 || len(state.VMs) != 0 || len(state.Events) != 0 {
+		t.Fatalf("real mode must start empty, got nodes=%d vms=%d events=%d", len(state.Nodes), len(state.VMs), len(state.Events))
+	}
+	if state.Overview.GPUsTotal != 0 || state.Overview.CoresTotal != 0 || state.Overview.ThroughputMips != 0 || state.Overview.ExitRate != 0 {
+		t.Fatalf("real mode must not invent overview values: %+v", state.Overview)
+	}
+
+	// No simulated nodes / fake VM lifecycles in real mode.
+	_, err := st.SimulateNode(model.SimulateNodeRequest{Name: "fake", GPUModel: "rtx4090", GPUCount: 1})
+	wantOpStatus(t, err, http.StatusForbidden)
+	_, err = st.CreateVM(model.CreateVMRequest{Name: "fake", NodeID: "node-1", GPUID: "node-1-gpu0", VCPUs: 1, MemoryMB: 1024, VramMB: 512})
+	wantOpStatus(t, err, http.StatusNotImplemented)
+	wantOpStatus(t, st.DeleteVM("vm-101"), http.StatusNotImplemented)
+	_, err = st.ActionVM("vm-101", "start")
+	wantOpStatus(t, err, http.StatusNotImplemented)
+
+	// Real node-agent registration and heartbeats are the only data source.
+	node, err := st.RegisterNode(model.RegisterNodeRequest{
+		ID: "node-real", Name: "real-gpu-host", Address: "10.20.0.5", MemTotalMB: 65536,
+		GPUs: []model.RegisterGPURequest{{
+			Index: 0, Name: "NVIDIA GeForce RTX 2060", PCIBus: "0000:01:00.0",
+			ComputeCapability: "7.5", SMCount: 30, Cores: 1920, VramTotalMB: 6144,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("RegisterNode real: %v", err)
+	}
+	if node.Simulated {
+		t.Fatal("registered node must not be simulated")
+	}
+	hb, err := st.HeartbeatNode("node-real", model.HeartbeatRequest{
+		CPUPercent: 11.5, MemUsedMB: 2048,
+		GPUs: []model.HeartbeatGPU{{Index: 0, UtilizationPct: 33, TempC: 42, PowerW: 55}},
+	})
+	if err != nil {
+		t.Fatalf("HeartbeatNode real: %v", err)
+	}
+	if hb.CPUPercent != 11.5 || hb.MemUsedMB != 2048 || hb.GPUs[0].UtilizationPct != 33 || hb.GPUs[0].TempC != 42 || hb.GPUs[0].PowerW != 55 {
+		t.Fatalf("real heartbeat values must be stored verbatim: %+v", hb)
+	}
+
+	// Ticker must not jitter or synthesise anything for real nodes.
+	st.tickSimulation(time.Now().UTC())
+	state = st.State()
+	if len(state.VMs) != 0 || state.Overview.ThroughputMips != 0 || state.Overview.ExitRate != 0 {
+		t.Fatalf("real mode ticker invented VM/metric data: vms=%d throughput=%v exit=%v", len(state.VMs), state.Overview.ThroughputMips, state.Overview.ExitRate)
+	}
+	n := state.Nodes[0]
+	if n.CPUPercent != 11.5 || n.MemUsedMB != 2048 {
+		t.Fatalf("real node metrics were modified without a heartbeat: cpu=%v mem=%d", n.CPUPercent, n.MemUsedMB)
+	}
+	if n.GPUs[0].UtilizationPct != 33 || n.GPUs[0].TempC != 42 || n.GPUs[0].PowerW != 55 {
+		t.Fatalf("real GPU metrics were modified without a heartbeat: %+v", n.GPUs[0])
+	}
+
+	// Offline detection is real logic and still allowed in real mode.
+	st.mu.Lock()
+	st.nodes["node-real"].LastSeen = time.Now().UTC().Add(-20 * time.Second)
+	st.mu.Unlock()
+	st.tickSimulation(time.Now().UTC())
+	state = st.State()
+	if state.Nodes[0].Status != model.NodeStatusOffline {
+		t.Fatalf("stale real node should go offline, got %s", state.Nodes[0].Status)
+	}
+	if len(state.Events) == 0 || state.Events[0].Kind != "node.offline" {
+		t.Fatalf("expected a real node.offline event, got %+v", state.Events)
+	}
+
+	// Demo state files must never be loaded into real mode.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	demoStore, err := NewStore(StoreConfig{Path: path, DemoMode: true})
+	if err != nil {
+		t.Fatalf("demo store: %v", err)
+	}
+	if _, err := demoStore.CreateVM(model.CreateVMRequest{Name: "demo", NodeID: "node-1", GPUID: "node-1-gpu0", VCPUs: 4, MemoryMB: 1024, VramMB: 512}); err != nil {
+		t.Fatalf("demo CreateVM: %v", err)
+	}
+	demoStore.Close()
+	realStore := newStoreWithConfig(t, StoreConfig{Path: path, DemoMode: false})
+	rs := realStore.State()
+	if len(rs.Nodes) != 0 || len(rs.VMs) != 0 || len(rs.Events) != 0 {
+		t.Fatalf("real store loaded demo state: nodes=%d vms=%d events=%d", len(rs.Nodes), len(rs.VMs), len(rs.Events))
 	}
 }
 

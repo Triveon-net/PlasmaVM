@@ -339,6 +339,40 @@ Befehle (Start/Stop/Reboot/Kill, VM anlegen) werden an die richtige Node geroute
   den echten Hypervisor (Node-Agent startet/überwacht `gpuvm`-Prozesse, Telemetrie aus dem
   GPU-Control-Block).
 
+### 4.11 Keine Fake-Daten-Regel (verbindlich)
+
+Das fertige/echt betriebene System zeigt im Webpanel **ausschließlich echte Werte**. Es darf
+keine einzige erfundene, simulierte oder „hübsch gemachte“ Zahl im Echtbetrieb geben — auch
+nicht als Platzhalter, Default, Seed oder UI-Fallback.
+
+- **Echtbetrieb (Default):** `PANEL_DEMO_MODE=false`. Keine Seed-Nodes/VMs, keine simulierten
+  Nodes, keine Jitter-/Random-Metriken, keine synthetischen IPs/MACs/Konsolen/Throughput- oder
+  Exit-Raten, keine erfundenen Temperaturen/Leistungswerte. Wo (noch) keine Daten vorliegen,
+  zeigt die UI leere Zustände bzw. „–“ statt Zahlen. Beispiel: Solange der Hypervisor-Runtime
+  nicht angeschlossen ist, liefern VM-Lifecycle-Endpunkte `501 runtime_not_connected` und
+  `/api/nodes/simulate` `403 demo_mode_disabled` — statt Fake-Transitions oder Fake-VMs.
+- **Demo-Modus (nur explizit):** `PANEL_DEMO_MODE=true` ist strikt opt-in, nutzt ein eigenes
+  State-File (`storage/panel_demo_state.json`) und wird in der UI klar als **Demo-Daten**
+  gebrandet (Topbar-Badge, Tags an simulierten Ansichten). Seeds, Simulator-Ticker,
+  Jitter-Metriken, Fake-Konsolen und `/api/nodes/simulate` existieren ausschließlich hier.
+  Demo-State wird niemals in den Echtmodus geladen (und umgekehrt).
+- **Datenherkunft im Echtbetrieb:**
+
+  | Anzeige | Einzige zulässige Quelle |
+  |---|---|
+  | Node-Liste, Status, Heartbeat, Offline-Erkennung | Node-Agent-Registrierung + Heartbeat (`last_seen`), offline nach 15 s |
+  | GPU-Inventar (Name, PCI, CC, SMs, Cores, VRAM) | Node-Agent (`nvidia-smi`/NVML) |
+  | GPU-Utilisation, Temperatur, Power | Node-Agent-Heartbeat (`nvidia-smi`/NVML) |
+  | GPU-Cores belegt / VRAM belegt | Scheduler aus realen VM-Zuweisungen (1 VM = 1 GPU) |
+  | VM-Liste, Status, vCPUs, RAM, VRAM, IP, MAC, Konsole | Hypervisor-Runtime / Node-Agent / GPU-Control-Block |
+  | Guest-MIPS, Exit-Rate, vCPU-Last | GPU-Control-Block-Telemetrie des Hypervisors |
+  | Events/Tasks | reale Aktionen, Scheduler-Entscheidungen, Node-Registrierung/Heartbeat |
+
+- **Tests:** Fixtures/Mocks/Simulatoren dürfen nur im Testprozess und im Demo-Modus existieren,
+  nie als Produktions-Seed oder Default-UI-Wert. Ein Test erzwingt den Echtmodus: leerer Start,
+  keine synthetischen Metriken durch den Ticker, `501`/`403` für Fake-Operationen, Demo-State
+  wird nicht in den Echtmodus geladen.
+
 ---
 
 ## 5. ISA-Umfang (AArch64, ARMv8.0-A)
@@ -456,7 +490,7 @@ GPUVM/
 | Phase | Inhalt | Akzeptanz | Aufwand (grob) |
 |---|---|---|---|
 | **0** | Scaffold, Toolchain, CPU-Referenz-Interpreter (A64-Integer-Subset), QEMU-Oracle-Harness | Differenztests grün für Basis-ALU/Branches/Loads | 1–2 Wochen |
-| **P** | **Control Plane & Webpanel (Goravel + Vanilla Frontend):** Cluster-Registry, Multi-GPU-Inventar, VM-Lifecycle/Placement, harte Single-GPU-/Cores-Invariante, Events/Tasks, Auth, Dark-Mode-UI; Mock-/Sim-Node-Agent | Panel läuft auf §4.10, mehrere simulierte Nodes/GPUs sichtbar, VM-Start mit `vcpus > gpu.cores` oder GPU-Wechsel wird abgelehnt, Invariantentests grün | 2–3 Wochen (früh, parallel zu Phase 1) |
+| **P** | **Control Plane & Webpanel (Goravel + Vanilla Frontend):** Cluster-Registry, Multi-GPU-Inventar, VM-Lifecycle/Placement, harte Single-GPU-/Cores-Invariante, Events/Tasks, Auth, Dark-Mode-UI; Mock-/Sim-Node-Agent nur hinter `PANEL_DEMO_MODE` (Default aus), Echtbetrieb nur echte Agent-/Hypervisor-Daten (§4.11) | Panel läuft auf §4.10, mehrere simulierte Nodes/GPUs im Demo-Modus sichtbar, VM-Start mit `vcpus > gpu.cores` oder GPU-Wechsel wird abgelehnt, Invariantentests grün, Echtmodus-Test „keine Fake-Daten“ grün | 2–3 Wochen (früh, parallel zu Phase 1) |
 | **1** | GPU-Kernel: 1 Thread, Registerfile, Basis-ALU/Branches/Loads direkt über Zero-Copy-Host-RAM; persistentes Kernel + Control-Block; **Benchmark** | Bare-metal-Programm auf GPU reproduziert erwartetes Ergebnis; **gemessene MIPS/PCIe-Latenz** vorliegen | 2–3 Wochen |
 | **2** | Vollständiges A64-Integer-Set + Exclusives + FP/NEON; Decoded-Block-Cache + VRAM-Page-Cache; Differential-Fuzzing (QEMU + CPU-Ref + RISU) | Hohe Instruktionsabdeckung, Fuzz über Nacht ohne Diff; Performance-Zahlen mit Cache | 3–5 Wochen |
 | **3** | Guest-Exceptions, MMU/Soft-TLB, GIC/Timer, PL011, PSCI; bare-metal-Test-OS; Linux-Kernel bis `init` | Linux bootet bis Userspace (initramfs) auf GPU | 3–5 Wochen |
@@ -493,7 +527,9 @@ GPUVM/
 7. **Control-Plane-/Scheduler-Tests:** API- und Unit-Tests für die harten Regeln aus §4.8:
    `vcpus > gpu.cores` → Ablehnung (409/422), `gpu_id` gehört nicht zu `node_id` → Ablehnung,
    GPU-Wechsel bei laufender VM → Ablehnung, Summe belegter Cores > `gpu.cores` → Ablehnung,
-   keine VM über zwei GPUs. Zusätzlich Cluster-Tests mit mehreren Mock-Nodes/GPUs.
+   keine VM über zwei GPUs. Zusätzlich Cluster-Tests mit mehreren Mock-Nodes/GPUs (nur
+   Demo-Modus/Testprozess) sowie Echtmodus-Tests für §4.11 (keine Fake-Daten, keine
+   synthetischen Metriken, keine Demo-Seeds, 501/403 für nicht angeschlossene Runtime).
 
 ---
 
@@ -563,6 +599,9 @@ fällen wir nach Phase 1/2 anhand der gemessenen Zahlen, nicht aus dem Bauch.
 
 ---
 
-*Status: Plan steht (inkl. Webpanel, Cluster, Multi-GPU-Invariante); Git-Repo mit `main` initialisiert,
-alle Änderungen werden committet. Als Nächstes: Phase P (Goravel-Control-Plane + Dark-Mode-Panel)
-und parallel Phase 0 (Scaffold + CPU-Referenz-Interpreter + QEMU-Differential-Harness).*
+*Status: Plan steht (inkl. Webpanel, Cluster, Multi-GPU-Invariante, §4.11 Keine-Fake-Daten-Regel).
+Phase P ist als MVP umgesetzt: Goravel-Control-Plane, Dark-Mode-Panel, Cluster-API, Scheduler-Invarianten,
+Node-Agent (`nvidia-smi`-Detektion + Heartbeat), Persistenz, Auth, Tests und API-Smoke-Test.
+Demo-/Sim-Daten sind strikt opt-in (`PANEL_DEMO_MODE`, Default aus); Echtbetrieb zeigt nur echte
+Agent-/Hypervisor-Daten. Als Nächstes: Phase 0 (CPU-Referenz-Interpreter + QEMU-Differential-Harness)
+und Phase 1 (GPU-Basis-Interpreter + Performance-Messung), danach Andocken der Runtime an die Control Plane.*

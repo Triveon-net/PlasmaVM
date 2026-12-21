@@ -140,6 +140,10 @@ function canWrite() {
   return !!S.user && (S.user.role === 'admin' || S.user.role === 'operator');
 }
 
+function isDemo() {
+  return !!(S.state && S.state.cluster && S.state.cluster.demo_mode);
+}
+
 function meterClass(pct) {
   if (pct >= 90) return 'danger';
   if (pct >= 75) return 'warn';
@@ -348,6 +352,7 @@ function updateChrome() {
   dot.className = `status-dot ${ov.nodes_online > 0 ? 'online' : 'offline'}`;
   document.getElementById('sidebar-version').textContent = `v${cl.version}`;
   document.getElementById('sidebar-mode').textContent = cl.mode;
+  document.getElementById('demo-badge').classList.toggle('hidden', !cl.demo_mode);
 
   // Breadcrumbs
   const crumbs = [];
@@ -581,6 +586,7 @@ function renderDashboard() {
   const avgUtil = gpus.length
     ? gpus.reduce((acc, x) => acc + (Number(x.gpu.utilization_percent) || 0), 0) / gpus.length
     : 0;
+  const hasVmTelemetry = isDemo() || ov.vms_total > 0;
 
   const stats = `<div class="stat-grid">
     <div class="stat-card ${ov.nodes_online < ov.nodes_total ? 'red' : 'green'}">
@@ -612,8 +618,8 @@ function renderDashboard() {
     </div>
     <div class="stat-card">
       <div class="stat-label">Guest-Throughput</div>
-      <div class="stat-value">${Number(ov.throughput_mips).toFixed(1)}<span class="unit">MIPS</span></div>
-      <div class="stat-sub">Exit-Rate ${fmtInt(ov.exit_rate)}/s · 1 vCPU = 1 CUDA-Thread</div>
+      <div class="stat-value">${hasVmTelemetry ? Number(ov.throughput_mips).toFixed(1) : '–'}<span class="unit">${hasVmTelemetry ? 'MIPS' : ''}</span></div>
+      <div class="stat-sub">${hasVmTelemetry ? `Exit-Rate ${fmtInt(ov.exit_rate)}/s` : 'keine VM-Telemetrie'} · 1 vCPU = 1 CUDA-Thread</div>
     </div>
   </div>`;
 
@@ -633,8 +639,8 @@ function renderDashboard() {
         <p class="page-subtitle">ARM64-vCPUs auf GPU · Guest-RAM im Host-RAM · harte Regel: 1 VM = 1 GPU, max. vCPUs = GPU-Cores</p>
       </div>
       <div class="header-actions">
-        ${canWrite() ? `<button class="btn accent" data-action="new-vm">${icon('plus', 14)} Neue VM</button>` : ''}
-        ${canWrite() ? `<button class="btn" data-action="new-node">${icon('server', 14)} Node hinzufügen</button>` : ''}
+        ${canWrite() && isDemo() ? `<button class="btn accent" data-action="new-vm">${icon('plus', 14)} Neue VM</button>` : ''}
+        ${canWrite() && isDemo() ? `<button class="btn" data-action="new-node">${icon('server', 14)} Demo-Node hinzufügen</button>` : ''}
       </div>
     </div>
     ${stats}
@@ -659,16 +665,16 @@ function renderDashboard() {
         <div class="card">
           <div class="card-head">
             <div class="card-title">${icon('activity')} Live-Telemetrie</div>
-            <span class="tag">simuliert</span>
+            <span class="tag">${isDemo() ? 'simuliert' : 'live'}</span>
           </div>
           <div class="card-body">
             <div class="chart-wrap"><canvas id="chart-live" class="chart-canvas"></canvas></div>
             <div class="chart-legend">
-              <span class="key"><span class="swatch"></span>Throughput <b class="mono">${Number(ov.throughput_mips).toFixed(1)} MIPS</b></span>
+              <span class="key"><span class="swatch"></span>Throughput <b class="mono">${hasVmTelemetry ? `${Number(ov.throughput_mips).toFixed(1)} MIPS` : '–'}</b></span>
               <span class="key"><span class="swatch orange"></span>ø GPU-Util <b class="mono">${avgUtil.toFixed(1).replace('.', ',')}%</b></span>
             </div>
             <div class="metric-strip" style="margin-top:12px">
-              <div class="metric-mini"><div class="k">Exit-Rate</div><div class="v">${fmtInt(ov.exit_rate)}/s</div></div>
+              <div class="metric-mini"><div class="k">Exit-Rate</div><div class="v">${hasVmTelemetry ? `${fmtInt(ov.exit_rate)}/s` : '–'}</div></div>
               <div class="metric-mini"><div class="k">Cores frei</div><div class="v">${fmtInt(ov.cores_free)}</div></div>
               <div class="metric-mini"><div class="k">VRAM frei</div><div class="v">${fmtMB(Math.max(0, ov.vram_total_mb - ov.vram_used_mb))}</div></div>
               <div class="metric-mini"><div class="k">Uptime</div><div class="v">${fmtUptime(st.cluster.uptime_sec)}</div></div>
@@ -820,11 +826,11 @@ function renderVM() {
         <div class="card">
           <div class="card-head">
             <div class="card-title">${icon('terminal')} Serielle Konsole</div>
-            <span class="tag">Platzhalter · simuliert</span>
+            <span class="tag">${isDemo() ? 'Platzhalter · simuliert' : 'live'}</span>
           </div>
           <div class="card-body">
             <div class="console" id="vm-console">${consoleLines}</div>
-            <div class="field-help" style="margin-top:8px">Die echte GPU-vCPU-Konsole (PL011/virtio-console) wird mit Phase 1–3 des Hypervisors angeschlossen.</div>
+            <div class="field-help" style="margin-top:8px">${isDemo() ? 'Demo-Modus: simulierte Konsole. Die echte GPU-vCPU-Konsole (PL011/virtio-console) wird mit Phase 1–3 des Hypervisors angeschlossen.' : 'Serielle Konsole wird vom GPUVM-Hypervisor gestreamt.'}</div>
           </div>
         </div>
         <div class="card">
@@ -836,7 +842,7 @@ function renderVM() {
         <div class="card">
           <div class="card-head">
             <div class="card-title">${icon('activity')} VM-Metriken</div>
-            <span class="tag">simuliert</span>
+            <span class="tag">${isDemo() ? 'simuliert' : 'live'}</span>
           </div>
           <div class="card-body">
             <div class="metric-strip">
@@ -896,9 +902,12 @@ function renderCluster() {
         <p class="page-subtitle">Cluster ${esc(st.cluster.name)} · Modus ${esc(st.cluster.mode)} · ${st.overview.nodes_online}/${st.overview.nodes_total} Nodes online · ${st.overview.gpus_total} GPUs</p>
       </div>
       <div class="header-actions">
-        ${canWrite() ? `<button class="btn accent" data-action="new-node">${icon('plus', 14)} Node hinzufügen</button>` : ''}
+        ${canWrite() && isDemo() ? `<button class="btn accent" data-action="new-node">${icon('plus', 14)} Demo-Node hinzufügen</button>` : ''}
       </div>
     </div>
+    ${isDemo()
+      ? `<div class="callout warn" style="margin-bottom:14px">${icon('alert')}<div><b>Demo-Modus aktiv:</b> Die angezeigten Nodes, VMs, Metriken und Konsolen sind simuliert. Im Echtbetrieb (Default) werden ausschließlich Daten von Node-Agenten und dem GPUVM-Hypervisor angezeigt.</div></div>`
+      : `<div class="callout info" style="margin-bottom:14px">${icon('info')}<div><b>Echtbetrieb:</b> Simulierte Nodes/VMs sind deaktiviert. Es werden ausschließlich echte Node-Agent-Daten (GPU-Inventar, Metriken, Heartbeats) und später Hypervisor-Telemetrie angezeigt.</div></div>`}
     <div class="callout info" style="margin-bottom:14px">
       ${icon('network')}
       <div><b>Clusterfähig:</b> Jeder Host startet einen Node-Agenten, der sich mit Token beim Coordinator registriert und per Heartbeat Inventar sowie Metriken meldet. Ein Host kann <b>1..N GPUs</b> besitzen; eine VM bleibt immer an genau eine GPU gebunden (max. vCPUs = Cores dieser GPU).</div>

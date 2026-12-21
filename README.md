@@ -25,6 +25,7 @@ Voraussetzungen: Go 1.25+ (Toolchain wird bei Bedarf automatisch geladen), Linux
 cd panel
 cp .env.example .env
 go run . artisan key:generate   # falls APP_KEY noch leer ist
+# Optional für Demo-Daten: PANEL_DEMO_MODE=true in .env setzen
 go run .                        # http://127.0.0.1:3000
 ```
 
@@ -35,10 +36,22 @@ Wichtige Env-Variablen:
 
 | Variable | Default | Bedeutung |
 |---|---|---|
+| `PANEL_DEMO_MODE` | `false` | **Nur explizit:** simulierte Demo-Daten/Seeds/Simulator. Default = Echtbetrieb ohne Fake-Werte |
 | `PANEL_ADMIN_PASSWORD` | `admin` | Admin-Passwort |
 | `CLUSTER_TOKEN` | `gpuvm-dev-token` | Token für Node-Agent-API (`X-Cluster-Token`) |
-| `PANEL_STATE_PATH` | `storage/panel_state.json` | Persistenz der Control Plane |
+| `PANEL_STATE_PATH` | `storage/panel_state.json` | Persistenz der Control Plane (Demo nutzt getrenntes `panel_demo_state.json`) |
 | `CLUSTER_NAME` | `gpuvm-cluster` | Anzeigename des Clusters |
+
+### Keine Fake-Daten-Regel
+
+Im Echtbetrieb (`PANEL_DEMO_MODE=false`, Default) zeigt das Panel **ausschließlich echte
+Werte**: GPU-Inventar und -Metriken kommen vom Node-Agent (`nvidia-smi`/NVML), Heartbeats und
+Offline-Erkennung sind real, VM-/Guest-Telemetrie kommt später aus dem Hypervisor-Control-Block.
+Solange der Runtime nicht angeschlossen ist, gibt es keine Fake-VMs/Transitions: VM-Lifecycle-
+Endpunkte liefern `501 runtime_not_connected`, `/api/nodes/simulate` liefert `403`.
+Seeds, Jitter-Metriken, Fake-Konsolen und simulierte Nodes existieren **nur** bei explizitem
+`PANEL_DEMO_MODE=true` (eigenes State-File, klar als „Demo-Daten“ gebrandet; Test
+`TestRealModeHasNoFakeData` erzwingt die Trennung).
 
 ## Node-Agent (Cluster)
 
@@ -62,8 +75,8 @@ unter **Nodes & Cluster** lassen sich alternativ simulierte Nodes mit 1–8 GPUs
 
 - Dark-Mode-UI im Proxmox-Stil: Sidebar-Tree `Datacenter → Nodes → GPUs/VMs`, Breadcrumbs,
   dichte Tabellen, Status-Badges, KPI-Karten.
-- **Dashboard:** Cluster-Health, GPU-/VRAM-Auslastung, Guest-Throughput/Exit-Rate (simuliert),
-  GPU-Karten, VM-Tabelle, Live-Sparkline, Event-Feed.
+- **Dashboard:** Cluster-Health, GPU-/VRAM-Auslastung, Guest-Throughput/Exit-Rate (echte
+  Hypervisor-Telemetrie; Demo nur im Demo-Modus), GPU-Karten, VM-Tabelle, Live-Sparkline, Event-Feed.
 - **Node-Ansicht:** GPU-Inventar (Modell, PCI, SMs, Cores, VRAM, Temp/Power/Util), VMs, Aktionen.
 - **VM-Ansicht:** Status, GPU-Pinning, vCPU/RAM/VRAM/Disk, Start/Stop/Reboot/Kill,
   Bearbeiten/Löschen, simulierte serielle Konsole, VM-Events.
@@ -71,6 +84,7 @@ unter **Nodes & Cluster** lassen sich alternativ simulierte Nodes mit 1–8 GPUs
 - **Events & Tasks:** Filterbare Historie aller Aktionen/Scheduler-Entscheidungen.
 - **Auth:** signiertes Session-Cookie (HMAC-SHA256, HttpOnly, SameSite=Lax), Rollen
   `admin`/`operator`/`viewer`.
+- **Demo-Modus:** nur opt-in, klar gebrandet, getrenntes State-File; keine Vermischung mit Echtbetrieb.
 
 ## API (Auszug)
 
@@ -107,7 +121,8 @@ BASE_URL=http://127.0.0.1:3000 ./scripts/smoke.sh
 
 Abgedeckt: Placement-Invarianten (Single-GPU, Cores-Cap, Overcommit, Offline-Nodes),
 VM-Lifecycle, Multi-GPU-Hosts, Node-Register/Heartbeat/Offline-Erkennung, Persistenz-Roundtrip,
-Auth-Tokens, `nvidia-smi`-Parser.
+Auth-Tokens, `nvidia-smi`-Parser sowie `TestRealModeHasNoFakeData` (echter Modus startet leer,
+keine synthetischen Metriken, Demo-State wird nie geladen).
 
 ## Projektstruktur
 

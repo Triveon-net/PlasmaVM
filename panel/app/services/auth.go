@@ -53,8 +53,23 @@ func NewAuth(secret []byte, users ...User) *Auth {
 	return &Auth{secret: secret, users: u}
 }
 
+// envLookup resolves configuration values. By default it reads the process
+// environment; the Goravel config bootstrap swaps in a lookup that also sees
+// values loaded from .env (with real process env taking precedence).
+var envLookup = os.Getenv
+
+func SetEnvLookup(fn func(string) string) {
+	if fn != nil {
+		envLookup = fn
+	}
+}
+
+func Env(key, fallback string) string {
+	return envOr(key, fallback)
+}
+
 func envOr(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+	if v := strings.TrimSpace(envLookup(key)); v != "" {
 		return v
 	}
 	return fallback
@@ -63,17 +78,14 @@ func envOr(key, fallback string) string {
 // NewAuthFromEnv builds the default credential set. The admin password defaults
 // to "admin" for local development and must be overridden in real deployments.
 func NewAuthFromEnv() *Auth {
-	secret := os.Getenv("APP_KEY")
-	if secret == "" {
-		secret = "gpuvm-dev-secret-change-me"
-	}
+	secret := envOr("APP_KEY", "gpuvm-dev-secret-change-me")
 	users := []User{
 		{Username: "admin", password: envOr("PANEL_ADMIN_PASSWORD", "admin"), Role: RoleAdmin},
 	}
-	if p := os.Getenv("PANEL_OPERATOR_PASSWORD"); p != "" {
+	if p := envOr("PANEL_OPERATOR_PASSWORD", ""); p != "" {
 		users = append(users, User{Username: "operator", password: p, Role: RoleOperator})
 	}
-	if p := os.Getenv("PANEL_VIEWER_PASSWORD"); p != "" {
+	if p := envOr("PANEL_VIEWER_PASSWORD", ""); p != "" {
 		users = append(users, User{Username: "viewer", password: p, Role: RoleViewer})
 	}
 	return NewAuth([]byte(secret), users...)
