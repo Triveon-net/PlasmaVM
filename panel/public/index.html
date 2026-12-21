@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>GPUVM — Cluster Control Plane</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <!-- Login -->
+  <div id="login-view" class="login-screen">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>
+        </div>
+        <h1>GPUVM</h1>
+      </div>
+      <p class="login-sub">Cluster Control Plane — ARM64 auf GPU</p>
+      <div id="login-error" class="form-error hidden"></div>
+      <form id="login-form" autocomplete="off">
+        <div class="field">
+          <label for="login-username">Benutzer</label>
+          <input class="input" id="login-username" name="username" type="text" value="admin" autocomplete="username" required>
+        </div>
+        <div class="field">
+          <label for="login-password">Passwort</label>
+          <input class="input" id="login-password" name="password" type="password" value="admin" autocomplete="current-password" required>
+        </div>
+        <button class="btn primary" type="submit" style="width:100%; padding:9px 12px; margin-top:4px;">Anmelden</button>
+      </form>
+      <div class="login-hint">Dev-Default: <span class="mono">admin / admin</span> · setzbar via <span class="mono">PANEL_ADMIN_PASSWORD</span></div>
+    </div>
+  </div>
+
+  <!-- App -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>
+        </div>
+        <div class="brand-name">GPUVM<span>Panel</span></div>
+      </div>
+      <div class="cluster-head">
+        <div class="eyebrow">Datacenter</div>
+        <div class="cluster-title">
+          <span class="status-dot online" id="sidebar-cluster-dot"></span>
+          <span id="sidebar-cluster-name">—</span>
+        </div>
+        <div class="cluster-meta" id="sidebar-cluster-meta"></div>
+      </div>
+      <nav class="tree" id="tree" aria-label="Cluster-Navigation"></nav>
+      <div class="sidebar-footer">
+        <span id="sidebar-version">v0.1.0-dev</span>
+        <span class="mono" id="sidebar-mode">coordinator</span>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <button class="icon-btn mobile-only" id="menu-toggle" title="Navigation" aria-label="Navigation umschalten">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <div class="breadcrumbs" id="breadcrumbs"></div>
+        <div class="topbar-right">
+          <div class="live-indicator"><span class="pulse-dot"></span>Live</div>
+          <div class="clock mono" id="clock">--:--:--</div>
+          <div class="user-chip">
+            <span id="user-name">—</span>
+            <span class="role" id="user-role">—</span>
+          </div>
+          <button class="btn ghost small" id="logout-btn">Logout</button>
+        </div>
+      </header>
+      <main class="content" id="view"></main>
+    </div>
+  </div>
+
+  <div id="modal-root" class="modal-backdrop hidden"></div>
+  <div id="toast-root" class="toasts"></div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+# Local env / secrets
+panel/.env
+panel/.env.*
+!panel/.env.example
+
+# Runtime state / logs / binaries
+panel/storage/
+panel/tmp/
+*.pid
+*.log
+/tmp/
+
+# Go build outputs
+panel/gpuvm-panel
+panel/bin/
+panel/vendor/
+
+# Node
+node_modules/
+
+# Host/GPU build artifacts (later phases)
+host/build/
+gpu/build/

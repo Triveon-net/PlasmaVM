@@ -1,0 +1,137 @@
+# GPUVM
+
+**ARM64 auf der GPU.** GPUVM ist ein Experiment: ein AArch64-Hypervisor, bei dem ein vCPU-Core
+als CUDA-Thread auf der GPU läuft, der Guest-RAM aber normaler Host-RAM bleibt. Dazu kommt eine
+clusterfähige Control Plane mit Dark-Mode-Webpanel (Go/Goravel + Vanilla HTML/CSS/JS), die
+Nodes, mehrere GPUs pro Host und VMs überwacht und steuert.
+
+> Status: Der Hypervisor-Kernel selbst ist noch nicht implementiert (Phasen 0–5 in
+> [`PLAN.md`](PLAN.md)). Das Webpanel, die Cluster-API, der Scheduler mit den harten
+> Single-GPU-Regeln, der Simulator und ein echter Node-Agent (GPU-Erkennung via `nvidia-smi`)
+> sind bereits lauffähig — mit simulierten VM-/GPU-Metriken, bis der Hypervisor andockt.
+
+## Harte Regeln
+
+- **1 VM = genau 1 GPU.** Eine VM läuft niemals über mehrere GPUs (kein Cross-GPU/Striping).
+- **vCPUs ≤ GPU-Cores.** Eine VM kann nie mehr vCPUs nutzen, als die gewählte GPU Cores hat.
+- **Kein Overcommit:** Die Summe der allozierten vCPUs/VRAM auf einer GPU bleibt innerhalb der
+  GPU-Kapazität. Durchgesetzt in Scheduler, API und UI.
+
+## Schnellstart (Panel)
+
+Voraussetzungen: Go 1.25+ (Toolchain wird bei Bedarf automatisch geladen), Linux.
+
+```bash
+cd panel
+cp .env.example .env
+go run . artisan key:generate   # falls APP_KEY noch leer ist
+go run .                        # http://127.0.0.1:3000
+```
+
+Login (Dev-Default): `admin` / `admin` (überschreibbar via `PANEL_ADMIN_PASSWORD`).
+Optional: `PANEL_OPERATOR_PASSWORD`, `PANEL_VIEWER_PASSWORD` für weitere Rollen.
+
+Wichtige Env-Variablen:
+
+| Variable | Default | Bedeutung |
+|---|---|---|
+| `PANEL_ADMIN_PASSWORD` | `admin` | Admin-Passwort |
+| `CLUSTER_TOKEN` | `gpuvm-dev-token` | Token für Node-Agent-API (`X-Cluster-Token`) |
+| `PANEL_STATE_PATH` | `storage/panel_state.json` | Persistenz der Control Plane |
+| `CLUSTER_NAME` | `gpuvm-cluster` | Anzeigename des Clusters |
+
+## Node-Agent (Cluster)
+
+Ein Host mit GPUs betreibt den Node-Agenten. Er erkennt GPUs per `nvidia-smi`, registriert sich
+beim Coordinator und sendet Heartbeats inkl. GPU-Metriken:
+
+```bash
+cd panel
+go build -o /tmp/gpuvm-nodeagent ./cmd/nodeagent
+
+COORDINATOR_URL=http://<coordinator>:3000 \
+CLUSTER_TOKEN=$CLUSTER_TOKEN \
+NODE_ID=node-4 NODE_NAME=gpu-node-04 \
+/tmp/gpuvm-nodeagent
+```
+
+Ohne Heartbeat (> 15 s) markiert der Coordinator die Node automatisch als offline. Im Panel
+unter **Nodes & Cluster** lassen sich alternativ simulierte Nodes mit 1–8 GPUs hinzufügen.
+
+## Panel-Funktionen (MVP)
+
+- Dark-Mode-UI im Proxmox-Stil: Sidebar-Tree `Datacenter → Nodes → GPUs/VMs`, Breadcrumbs,
+  dichte Tabellen, Status-Badges, KPI-Karten.
+- **Dashboard:** Cluster-Health, GPU-/VRAM-Auslastung, Guest-Throughput/Exit-Rate (simuliert),
+  GPU-Karten, VM-Tabelle, Live-Sparkline, Event-Feed.
+- **Node-Ansicht:** GPU-Inventar (Modell, PCI, SMs, Cores, VRAM, Temp/Power/Util), VMs, Aktionen.
+- **VM-Ansicht:** Status, GPU-Pinning, vCPU/RAM/VRAM/Disk, Start/Stop/Reboot/Kill,
+  Bearbeiten/Löschen, simulierte serielle Konsole, VM-Events.
+- **Cluster-Ansicht:** Node-Liste, Registrierungs-API (curl-Beispiel), Placement-Invarianten.
+- **Events & Tasks:** Filterbare Historie aller Aktionen/Scheduler-Entscheidungen.
+- **Auth:** signiertes Session-Cookie (HMAC-SHA256, HttpOnly, SameSite=Lax), Rollen
+  `admin`/`operator`/`viewer`.
+
+## API (Auszug)
+
+Alle Panel-Endpunkte unter `/api` benötigen ein Session-Cookie (Login: `POST /api/login`).
+Node-Agent-Endpunkte nutzen `X-Cluster-Token`.
+
+| Methode | Pfad | Beschreibung |
+|---|---|---|
+| `POST` | `/api/login` | `{username, password}` → Session-Cookie |
+| `GET` | `/api/state` | Kompletter Cluster-Snapshot (Nodes, GPUs, VMs, Events, Overview) |
+| `GET` | `/api/nodes`, `/api/nodes/{id}` | Node-Inventar / Node + VMs |
+| `GET` | `/api/gpus` | Alle GPUs im Cluster |
+| `GET/POST` | `/api/vms` | VMs listen / erstellen (validiert gegen §4.8) |
+| `GET/PUT/DELETE` | `/api/vms/{id}` | VM lesen / ändern / löschen |
+| `POST` | `/api/vms/{id}/action` | `{action: start\|stop\|reboot\|kill}` |
+| `POST` | `/api/nodes/simulate` | Simulierte Node mit 1–8 GPUs anlegen |
+| `DELETE` | `/api/nodes/{id}` | Node entfernen (nur ohne VMs) |
+| `GET` | `/api/events` | Event-/Task-Log |
+| `POST` | `/api/nodes/register` | Node-Agent-Registrierung (`X-Cluster-Token`) |
+| `POST` | `/api/nodes/{id}/heartbeat` | Node-Heartbeat inkl. Metriken (`X-Cluster-Token`) |
+
+Fehlerformat: `{"error": "...", "code": "..."}`; Scheduler-Regeln liefern `409`/`422` mit
+Codes wie `gpu_cores_exceeded`, `gpu_node_mismatch`, `insufficient_gpu_cores`,
+`insufficient_gpu_vram`, `vm_running`, `node_offline`.
+
+## Tests
+
+```bash
+cd panel
+go test ./scheduler ./nodeagent ./app/services
+# API-Smoke-Test gegen laufenden Server:
+BASE_URL=http://127.0.0.1:3000 ./scripts/smoke.sh
+```
+
+Abgedeckt: Placement-Invarianten (Single-GPU, Cores-Cap, Overcommit, Offline-Nodes),
+VM-Lifecycle, Multi-GPU-Hosts, Node-Register/Heartbeat/Offline-Erkennung, Persistenz-Roundtrip,
+Auth-Tokens, `nvidia-smi`-Parser.
+
+## Projektstruktur
+
+```
+PLAN.md                  # vollständiger Hypervisor-/Panel-/Cluster-Plan
+panel/                   # Go + Goravel Control Plane & Webpanel
+  app/http/              # Controller, Auth-Middleware
+  app/services/          # Store, Simulator, Auth, Persistenz
+  model/                 # Node/GPU/VM/Event-Typen, GPU-Presets
+  scheduler/             # harte Single-GPU-/Cores-/Kapazitätsregeln
+  nodeagent/             # GPU-Erkennung + Coordinator-Client
+  cmd/nodeagent/         # Node-Agent-Binary
+  public/                # index.html, assets/app.css, assets/app.js, favicon
+  scripts/smoke.sh       # API-Smoke-Test
+  tests/                 # Goravel-Tests
+```
+
+## Roadmap
+
+Der Hypervisor-Kern (AArch64-Interpreter auf CUDA, Host-RAM + VRAM-Cache, MMU/TLB, GIC/Timer,
+virtio, Linux/Ubuntu-Boot, Performance-Messung) folgt dem Phasenplan in [`PLAN.md`](PLAN.md).
+Die Control Plane ist so gebaut, dass der Node-Agent später die echten `gpuvm`-Prozesse startet
+und Telemetrie aus dem GPU-Control-Block liefert.
+
+## Lizenz
+
+MIT — siehe [`LICENSE`](LICENSE).
