@@ -61,9 +61,18 @@ int HvVm::init() {
   // GICv2 has an 8-bit CPU target field and supports at most 8 CPU
   // interfaces. Advertising more makes Linux try to online CPUs whose IPIs
   // can never be routed, hanging SMP bringup in synchronize_rcu.
-  if (opt.vcpus > 8) {
-    fprintf(stderr, "hv: GICv2 supports at most 8 vCPUs, clamping %d -> 8\n", opt.vcpus);
-    opt.vcpus = 8;
+  // The software-emulated vCPUs are slow (few MIPS total), so booting more
+  // than 2 of them livelocks Linux in timer-tick/scheduler softirq storms.
+  int maxVcpus = 2;
+  if (const char* e = getenv("GPUVM_MAX_VCPUS")) {
+    int v = atoi(e);
+    if (v > 0) maxVcpus = v;
+  }
+  if (maxVcpus > 8) maxVcpus = 8;
+  if (opt.vcpus > maxVcpus) {
+    fprintf(stderr, "hv: clamping vCPUs %d -> %d (GPUVM_MAX_VCPUS, max %d for GICv2)\n",
+            opt.vcpus, maxVcpus, 8);
+    opt.vcpus = maxVcpus;
   }
   m.cpu_count = opt.vcpus;
   m.gic.set_cpu_count((unsigned)opt.vcpus);

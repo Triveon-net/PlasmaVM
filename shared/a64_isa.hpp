@@ -32,13 +32,39 @@
 // Cross-vCPU memory ordering. Guest vCPUs run as independent CUDA threads that
 // share guest RAM; guest DMB/DSB and acquire/release semantics must fence
 // those accesses or SMP spinlocks can deadlock on stale/reordered loads.
+// All vCPUs live on the same GPU (the host only touches guest RAM between
+// synchronous kernel launches), so device-scope fences are sufficient and
+// much cheaper than system-scope fences over PCIe.
 #if defined(__CUDA_ARCH__)
-#define GPUVM_SYS_FENCE() __threadfence_system()
+#define GPUVM_SYS_FENCE() __threadfence()
 #else
 #define GPUVM_SYS_FENCE() do {} while (0)
 #endif
 
 #define GPUVM_COMPILER_BARRIER() asm volatile("" ::: "memory")
+
+// Fast cross-vCPU exclusive-access serialization: striped locks in VRAM
+// (device atomics) instead of PCIe/system-scope atomics on guest RAM.
+#if defined(__CUDACC__)
+__device__ unsigned g_gpuvm_stripe_lock[64] = {};
+#endif
+GPUVM_HD void gpuvm_lock_stripe(uint64_t pa) {
+#if defined(__CUDA_ARCH__)
+  unsigned* lk = &g_gpuvm_stripe_lock[(pa >> 12) & 63u];
+  while (atomicCAS(lk, 0u, 1u) != 0u) {}
+  __threadfence();
+#else
+  (void)pa;
+#endif
+}
+GPUVM_HD void gpuvm_unlock_stripe(uint64_t pa) {
+#if defined(__CUDA_ARCH__)
+  __threadfence();
+  atomicExch(&g_gpuvm_stripe_lock[(pa >> 12) & 63u], 0u);
+#else
+  (void)pa;
+#endif
+}
 
 // Cycle profiler (opt-in with -DGPUVM_PROFILE). clock64 counts per-SM cycles;
 // with a single active warp it is a faithful wall-clock proxy for that warp.
@@ -576,52 +602,26 @@ GPUVM_HD uint64_t gpuvm_atomic_cas64(void* p, uint64_t expected, uint64_t desire
 GPUVM_HD bool gpuvm_ram_cas(A64State& s, uint64_t pa, unsigned size, uint64_t expected,
                             uint64_t newv) {
   if (!pa_in_ram(s, pa, size)) return false;
-  uint64_t off = pa - s.ram_base;
   uint64_t mask = (size == 8) ? ~0ULL : ones(size * 8u);
   expected &= mask;
   newv &= mask;
-  uint8_t* base = s.ram;
   bool ok = false;
   if (!s.smp_active) {
     // Single active vCPU: no cross-CPU race possible; plain compare+write is
-    // much faster than a system-scope atomic over PCIe.
+    // much faster than any atomic/lock.
     uint64_t cur = 0;
     if (!pa_read(s, pa, size, cur)) return false;
     if ((cur & mask) != expected) return false;
     return pa_write(s, pa, size, newv);
   }
-  if (size == 8 && (off & 7ULL) == 0) {
-    ok = (gpuvm_atomic_cas64(base + off, expected, newv) == expected);
-  } else if (size == 4 && (off & 3ULL) == 0) {
-    ok = (gpuvm_atomic_cas32(base + off, (uint32_t)expected, (uint32_t)newv) ==
-          (uint32_t)expected);
-  } else if (size < 4 && ((off & 3ULL) + size) <= 4ULL) {
-    // Sub-word access inside one aligned 32-bit word: CAS the containing word.
-    uint64_t woff = off & ~3ULL;
-    unsigned shift = (unsigned)((off & 3ULL) * 8ULL);
-    uint32_t fmask = (size == 4) ? 0xFFFFFFFFu : (uint32_t)(((1ULL << (size * 8u)) - 1ULL) << shift);
-    void* wp = base + woff;
-    for (;;) {
-      uint32_t cur = gpuvm_atomic_cas32(wp, 0u, 0u); // atomic read (no change)
-      if (((cur & fmask) >> shift) != (uint32_t)expected) { ok = false; break; }
-      uint32_t desired = (cur & ~fmask) | ((uint32_t)newv << shift);
-      uint32_t got = gpuvm_atomic_cas32(wp, cur, desired);
-      if (got == cur) { ok = true; break; }
-    }
-  } else {
-    // Rare misaligned/cross-word case: fall back to plain read-compare-write.
-    uint64_t cur = 0;
-    if (!pa_read(s, pa, size, cur)) return false;
-    if ((cur & mask) == expected) {
-      ok = pa_write(s, pa, size, newv);
-      return ok;
-    }
-    return false;
+  // Serialize read-compare-write with fast device-scope striped locks.
+  // pa_write also updates dirty_map / icache invalidation side effects.
+  gpuvm_lock_stripe(pa);
+  uint64_t cur = 0;
+  if (pa_read(s, pa, size, cur) && ((cur & mask) == expected)) {
+    ok = pa_write(s, pa, size, newv);
   }
-  if (ok) {
-    if (s.dirty_map) s.dirty_map[(uint32_t)(off >> 12)] = 1;
-    if (s.ifetch_valid && ((pa ^ s.ifetch_pa_page) >> 12) == 0) s.ifetch_valid = 0;
-  }
+  gpuvm_unlock_stripe(pa);
   return ok;
 }
 
