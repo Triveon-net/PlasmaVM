@@ -31,9 +31,13 @@
 // per-block shared-memory state (fast path). Threads 1..31 of each block idle.
 // This keeps each vCPU on the fast shared-memory path while running many vCPUs
 // concurrently (one block = one vCPU = one CUDA core lane, 1 warp reserved).
+__device__ uint64_t g_wild_src = 0;
+__device__ uint64_t g_wild_dst = 0;
+
 __global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states,
                                                          int nvcpus, uint64_t slice,
-                                                         uint64_t* steps_done) {
+                                                         uint64_t* steps_done,
+                                                         uint64_t* trace_pc) {
   __shared__ gpuvm::A64State sh;
   int idx = blockIdx.x;
   if (idx >= nvcpus || threadIdx.x != 0) return;
@@ -43,8 +47,16 @@ __global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states
     sh.icache_tags[i] = gpuvm::A64State::ICACHE_INVALID_TAG;
   uint64_t steps = 0;
   while (steps < slice) {
+    uint64_t prev_pc = sh.pc;
+    if (idx == 0 && trace_pc) trace_pc[steps & 1023u] = sh.pc;
     bool cont = gpuvm::a64_step(sh);
     ++steps;
+    if (idx == 0 && sh.pc >= 0xffff800009130000ULL && sh.pc < 0xffff80000b000000ULL &&
+        !(prev_pc >= 0xffff800009130000ULL && prev_pc < 0xffff80000b000000ULL)) {
+      g_wild_src = prev_pc;
+      g_wild_dst = sh.pc;
+      break;
+    }
     if (!cont) {
       if (sh.sys_mode && sh.trap == gpuvm::TRAP_NONE) continue; // exception delivered
       break;
@@ -181,10 +193,16 @@ int main(int argc, char** argv) {
 
   gpuvm::A64State* deviceStates = nullptr;
   uint64_t* deviceSteps = nullptr;
+  uint64_t* deviceTrace = nullptr;
   CUDA_CHECK(cudaMalloc((void**)&deviceStates, (size_t)nvcpus * sizeof(gpuvm::A64State)));
   CUDA_CHECK(cudaMalloc((void**)&deviceSteps, (size_t)nvcpus * sizeof(uint64_t)));
+  if (getenv("GPUVM_TRACE")) {
+    CUDA_CHECK(cudaMalloc((void**)&deviceTrace, 1024 * sizeof(uint64_t)));
+    CUDA_CHECK(cudaMemset(deviceTrace, 0, 1024 * sizeof(uint64_t)));
+  }
   std::vector<gpuvm::A64State> hostStates((size_t)nvcpus);
   std::vector<uint64_t> hostSteps((size_t)nvcpus, 0);
+  std::vector<uint64_t> hostTrace(1024, 0);
 
   uint64_t totalSteps = 0;
   bool stop = false;
@@ -254,7 +272,7 @@ int main(int argc, char** argv) {
                             (size_t)runCount * sizeof(gpuvm::A64State), cudaMemcpyHostToDevice));
 
       CUDA_CHECK(cudaEventRecord(evStart));
-      vcpu_sys_kernel<<<runCount, 32>>>(deviceStates, runCount, budget, deviceSteps);
+      vcpu_sys_kernel<<<runCount, 32>>>(deviceStates, runCount, budget, deviceSteps, deviceTrace);
       CUDA_CHECK(cudaGetLastError());
       CUDA_CHECK(cudaEventRecord(evStop));
       CUDA_CHECK(cudaStreamSynchronize(0));
@@ -266,6 +284,10 @@ int main(int argc, char** argv) {
                             (size_t)runCount * sizeof(uint64_t), cudaMemcpyDeviceToHost));
       CUDA_CHECK(cudaMemcpy(hostStates.data(), deviceStates,
                             (size_t)runCount * sizeof(gpuvm::A64State), cudaMemcpyDeviceToHost));
+      if (deviceTrace) {
+        CUDA_CHECK(cudaMemcpy(hostTrace.data(), deviceTrace,
+                              1024 * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+      }
 
       for (int k = 0; k < runCount; ++k) {
         int i = runIdx[(size_t)k];
@@ -273,6 +295,27 @@ int main(int argc, char** argv) {
         vm.vcpu(i) = hostStates[(size_t)k];
         vm.vcpu(i).ram = hostRam;
         vm.vcpu(i).dirty_map = nullptr;
+      }
+
+      // Wild-jump detector: kernel text is _text.._etext (0xffff800008000000..
+      // 0xffff800009130000). Executing from the data/bss region means the guest
+      // jumped into non-code (mis-emulated branch/return). Physical addresses
+      // (early boot, MMU off) are normal and must not trip this.
+      if (deviceTrace && vm.s.pc >= 0xffff800009130000ULL && vm.s.pc < 0xffff80000b000000ULL) {
+        uint64_t wsrc = 0, wdst = 0;
+        CUDA_CHECK(cudaMemcpyFromSymbol(&wsrc, g_wild_src, sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemcpyFromSymbol(&wdst, g_wild_dst, sizeof(uint64_t)));
+        uint64_t finalSteps = (runCount > 0) ? hostSteps[0] : 0;
+        fprintf(stderr,
+                "gpuvm-sys: WILD PC 0x%llx at step %llu\n"
+                "gpuvm-sys:   faulting insn pc=0x%llx -> dst=0x%llx\n",
+                (unsigned long long)vm.s.pc, (unsigned long long)totalSteps,
+                (unsigned long long)wsrc, (unsigned long long)wdst);
+        for (int t = 0; t < 32; ++t) {
+          uint64_t p = hostTrace[(size_t)((finalSteps - 32 + t) & 1023)];
+          fprintf(stderr, "  [%d] pc=0x%llx\n", t, (unsigned long long)p);
+        }
+        exit(3);
       }
     }
 
