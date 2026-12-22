@@ -29,6 +29,16 @@
 #define GPUVM_NOINLINE inline
 #endif
 
+// Cycle profiler (opt-in with -DGPUVM_PROFILE). clock64 counts per-SM cycles;
+// with a single active warp it is a faithful wall-clock proxy for that warp.
+#if defined(GPUVM_PROFILE) && defined(__CUDA_ARCH__)
+#define GPUVM_PROF_T0 uint64_t _prof_t0 = clock64()
+#define GPUVM_PROF_TICK(s, f) (s).f += (clock64() - _prof_t0)
+#else
+#define GPUVM_PROF_T0
+#define GPUVM_PROF_TICK(s, f) (void)0
+#endif
+
 namespace gpuvm {
 
 enum TrapReason : uint32_t {
@@ -57,6 +67,7 @@ struct A64State {
   uint8_t* ram;
   uint64_t ram_base;
   uint64_t ram_size;
+  uint8_t* dirty_map;
   // Local exclusive monitor (single vCPU); LDXR/STXR and CLREX use this.
   uint64_t excl_addr;
   uint32_t excl_valid;
@@ -120,6 +131,12 @@ struct A64State {
   uint64_t exc_last_elr;
   uint64_t exc_last_far;
   uint64_t exc_last_vec;
+  // Cycle profiler (device, clock64). Accumulated only when GPUVM_PROFILE is
+  // defined; the fields stay in the struct so the panel can also report them.
+  uint64_t prof_total_cycles;
+  uint64_t prof_fetch_cycles;
+  uint64_t prof_mem_cycles;
+  uint64_t prof_translate_cycles;
   // Direct-mapped software TLB (keyed by 4 KiB VA page; flushed on TLBI and
   // on TTBR/TCR/SCTLR updates). Flags: bit0 valid, bit1 AP[1] (EL0 access),
   // bit2 AP[2] (read-only), bit3 UXN, bit4 PXN, bit5 DBM, bits6-7 level.
@@ -159,6 +176,7 @@ GPUVM_HD void a64_init(A64State& s) {
   s.ram = nullptr;
   s.ram_base = 0;
   s.ram_size = 0;
+  s.dirty_map = nullptr;
   s.excl_addr = 0;
   s.excl_valid = 0;
   s.excl_size = 0;
@@ -222,6 +240,10 @@ GPUVM_HD void a64_init(A64State& s) {
   s.exc_last_elr = 0;
   s.exc_last_far = 0;
   s.exc_last_vec = 0;
+  s.prof_total_cycles = 0;
+  s.prof_fetch_cycles = 0;
+  s.prof_mem_cycles = 0;
+  s.prof_translate_cycles = 0;
   for (unsigned i = 0; i < A64State::TLB_SIZE; ++i) {
     s.tlb_va[i] = 0;
     s.tlb_pa[i] = 0;
@@ -477,6 +499,7 @@ GPUVM_NOINLINE bool pa_read(const A64State& s, uint64_t pa, unsigned size, uint6
 GPUVM_NOINLINE bool pa_write(A64State& s, uint64_t pa, unsigned size, uint64_t v) {
   if (!pa_in_ram(s, pa, size)) return false;
   uint64_t off = pa - s.ram_base;
+  if (s.dirty_map) s.dirty_map[(uint32_t)(off >> 12)] = 1;
   // Guest stores may patch code: drop the cached fetch page so later
   // instruction fetches see the new bytes (I-cache maintenance is a no-op).
   if (s.ifetch_valid && ((pa ^ s.ifetch_pa_page) >> 12) == 0) s.ifetch_valid = 0;
@@ -587,8 +610,10 @@ GPUVM_NOINLINE void a64_data_abort(A64State& s, uint64_t va, unsigned size, bool
 // Returns false and sets dfsc on translation/access/permission faults.
 GPUVM_NOINLINE bool a64_translate(A64State& s, uint64_t va, bool write, bool fetch,
                             uint64_t& pa, uint32_t& dfsc) {
+  GPUVM_PROF_T0;
   if ((s.sctlr_el1 & 1ULL) == 0) {
     pa = va;
+    GPUVM_PROF_TICK(s, prof_translate_cycles);
     return true;
   }
   // Fast path before the TCR/TTBR decode: the TLB is flushed on every
@@ -626,6 +651,7 @@ GPUVM_NOINLINE bool a64_translate(A64State& s, uint64_t va, bool write, bool fet
         }
       }
       pa = s.tlb_pa[raw_idx] | (va & 0xFFFULL);
+      GPUVM_PROF_TICK(s, prof_translate_cycles);
       return true;
     }
   }
@@ -766,13 +792,16 @@ GPUVM_NOINLINE bool a64_translate(A64State& s, uint64_t va, bool write, bool fet
     s.tlb_flags[tlb_idx] = 1u | (ap1 ? 2u : 0u) | (ap2 ? 4u : 0u) |
                            (uxn ? 8u : 0u) | (pxn ? 16u : 0u) |
                            (dbm ? 32u : 0u) | (level << 6);
+    GPUVM_PROF_TICK(s, prof_translate_cycles);
     return true;
   }
   dfsc = 0x04u;
+  GPUVM_PROF_TICK(s, prof_translate_cycles);
   return false;
 }
 
 GPUVM_NOINLINE bool a64_fetch(A64State& s, uint64_t va, uint32_t& inst) {
+  GPUVM_PROF_T0;
   uint64_t pa = va;
   if (s.sctlr_el1 & 1ULL) {
     uint64_t va_page = va & ~0xFFFULL;
@@ -784,6 +813,7 @@ GPUVM_NOINLINE bool a64_fetch(A64State& s, uint64_t va, uint32_t& inst) {
         uint32_t ec = (s.el == 0) ? 0x20u : 0x21u;
         uint32_t esr = (ec << 26) | (1u << 25) | (dfsc & 0x3Fu);
         a64_deliver(s, 0, esr, va, s.pc);
+        GPUVM_PROF_TICK(s, prof_fetch_cycles);
         return false;
       }
       s.ifetch_va_page = va_page;
@@ -798,6 +828,7 @@ GPUVM_NOINLINE bool a64_fetch(A64State& s, uint64_t va, uint32_t& inst) {
     unsigned li = ln & (A64State::ICACHE_LINES - 1u);
     if (s.icache_tags[li] == ln) {
       inst = s.icache_words[li][(unsigned)((pa >> 2) & (A64State::ICACHE_LINE_WORDS - 1u))];
+      GPUVM_PROF_TICK(s, prof_fetch_cycles);
       return true;
     }
     uint64_t line_pa = pa & ~(uint64_t)(A64State::ICACHE_LINE_BYTES - 1u);
@@ -819,6 +850,7 @@ GPUVM_NOINLINE bool a64_fetch(A64State& s, uint64_t va, uint32_t& inst) {
       }
       s.icache_tags[li] = ln;
       inst = s.icache_words[li][(unsigned)((pa >> 2) & (A64State::ICACHE_LINE_WORDS - 1u))];
+      GPUVM_PROF_TICK(s, prof_fetch_cycles);
       return true;
     }
   }
@@ -827,9 +859,11 @@ GPUVM_NOINLINE bool a64_fetch(A64State& s, uint64_t va, uint32_t& inst) {
     uint32_t ec = (s.el == 0) ? 0x20u : 0x21u;
     uint32_t esr = (ec << 26) | (1u << 25) | 0x07u;
     a64_deliver(s, 0, esr, va, s.pc);
+    GPUVM_PROF_TICK(s, prof_fetch_cycles);
     return false;
   }
   inst = (uint32_t)raw;
+  GPUVM_PROF_TICK(s, prof_fetch_cycles);
   return true;
 }
 
@@ -866,6 +900,7 @@ GPUVM_NOINLINE bool mem_read1(A64State& s, uint64_t va, unsigned size, uint64_t&
 }
 
 GPUVM_NOINLINE bool mem_read(A64State& s, uint64_t va, unsigned size, uint64_t& out) {
+  GPUVM_PROF_T0;
   if (s.sys_mode && size > 1u) {
     // Accesses may cross a 4 KiB page boundary; handle the two pages
     // separately so each chunk uses its own translation.
@@ -874,14 +909,17 @@ GPUVM_NOINLINE bool mem_read(A64State& s, uint64_t va, unsigned size, uint64_t& 
       uint64_t acc = 0;
       for (unsigned i = 0; i < size; ++i) {
         uint64_t b = 0;
-        if (!mem_read1(s, va + i, 1, b)) return false;
+        if (!mem_read1(s, va + i, 1, b)) { GPUVM_PROF_TICK(s, prof_mem_cycles); return false; }
         acc |= (b & 0xFFULL) << (8u * i);
       }
       out = acc;
+      GPUVM_PROF_TICK(s, prof_mem_cycles);
       return true;
     }
   }
-  return mem_read1(s, va, size, out);
+  bool r = mem_read1(s, va, size, out);
+  GPUVM_PROF_TICK(s, prof_mem_cycles);
+  return r;
 }
 
 GPUVM_NOINLINE bool mem_write1(A64State& s, uint64_t va, unsigned size, uint64_t v) {
@@ -914,16 +952,20 @@ GPUVM_NOINLINE bool mem_write1(A64State& s, uint64_t va, unsigned size, uint64_t
 }
 
 GPUVM_NOINLINE bool mem_write(A64State& s, uint64_t va, unsigned size, uint64_t v) {
+  GPUVM_PROF_T0;
   if (s.sys_mode && size > 1u) {
     unsigned off = (unsigned)(va & 0xFFFULL);
     if (off + size > 0x1000u) {
       for (unsigned i = 0; i < size; ++i) {
-        if (!mem_write1(s, va + i, 1, (v >> (8u * i)) & 0xFFULL)) return false;
+        if (!mem_write1(s, va + i, 1, (v >> (8u * i)) & 0xFFULL)) { GPUVM_PROF_TICK(s, prof_mem_cycles); return false; }
       }
+      GPUVM_PROF_TICK(s, prof_mem_cycles);
       return true;
     }
   }
-  return mem_write1(s, va, size, v);
+  bool r = mem_write1(s, va, size, v);
+  GPUVM_PROF_TICK(s, prof_mem_cycles);
+  return r;
 }
 
 // ---------- registers / flags ----------

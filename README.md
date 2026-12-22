@@ -133,7 +133,8 @@ OUT=/tmp/gv-initrd.cpio.gz ./scripts/build_guest_initrd.sh
 ssh -i /tmp/gpuvm_sshkey -p 2222 root@127.0.0.1
 ```
 
-Hinweis: Der GPU-System-Runner ist mit ~0,9–1,2 MIPS rund 10–15× langsamer als die CPU-Referenz
+Hinweis: Der GPU-System-Runner erreicht je nach Boot-Phase ~0,5–1,2 MIPS (einfacher
+User-Mode-Loop ~1,5 MIPS) und ist damit rund 10–20× langsamer als die CPU-Referenz
 (ein CUDA-Thread = eine Warp-Lane); ein vollständiger Ubuntu-Boot dauert dort entsprechend
 lange. Mit `earlycon=pl011,0x09000000` erscheinen die ersten Kernel-Zeilen nach ca. 60–90 Mio.
 Guest-Schritten (~1,5–2,5 min auf der GPU), danach zeigt die Konsole laufend Boot-Fortschritt.
@@ -153,6 +154,13 @@ Optionen: `--max-steps 0` (unbegrenzt), `--no-uart` (kein Live-UART auf stdout),
 `--uart-log FILE`, `--hostfwd tcp|udp:hostport:guestip:guestport`, `--rng`.
 Die Host-Stdin wird als PL011-RX in den Guest gespeist.
 
+Der GPU-Runner kann Guest-RAM als **VRAM-Page-Cache** spiegeln (Default an,
+`GPUVM_VRAM_CACHE=0` schaltet es ab): Guest-RAM bleibt kanonisch im Host-RAM, die
+GPU liest/schreibt gegen einen VRAM-Spiegel und nur dirty Pages werden an jedem
+Slice-Boundary gebatcht zurückgeschrieben/aufgefrischt. Profiling (Clock64-Cycles
+pro Slice) gibt es als Opt-in-Build: `nvcc ... -DGPUVM_PROFILE` — dann druckt
+`gpuvm-sys` `cycles/step` plus die Aufteilung `fetch/mem/translate/compute`.
+
 Gemessene Werte auf dem Dev-Host (AMD A8-6600K, 31 GB RAM, RTX 2060, Details in
 [`docs/findings.md`](docs/findings.md)):
 
@@ -161,7 +169,7 @@ Gemessene Werte auf dem Dev-Host (AMD A8-6600K, 31 GB RAM, RTX 2060, Details in
 | CPU-Referenz, User-Mode-Benchmark | ~30–33 MIPS | 1 Thread |
 | CPU-Referenz, System-Mode-Boot | ~11–14 MIPS | Ubuntu-Boot ~7–11 min |
 | GPU RTX 2060, User-Mode (`gpuvm-gpu`) | ~1.5 MIPS | 1 CUDA-Thread = 1 vCPU, 1/32 Warp-Lanes, Shared-Memory-State + I-Line-Cache |
-| GPU RTX 2060, System-Mode (`gpuvm-sys`) | ~0.9–1.2 MIPS | zero-copy Host-RAM; Traps/Timer/Slirp hostseitig |
+| GPU RTX 2060, System-Mode (`gpuvm-sys`) | ~0.5–1.2 MIPS | je nach Boot-Phase; VRAM-Page-Cache + Zero-Copy-Fallback |
 | QEMU TCG (User-Mode-Referenz) | ~627 MIPS | Oracle, nicht Teil des Hypervisors |
 
 Der GPU-System-Mode-Runner führt denselben AArch64-Interpreter als CUDA-Thread aus

@@ -140,19 +140,28 @@ Two host runners use it:
   Ubuntu ports lists over slirp, but GPG/lz4 verification of tens of MB is very
   slow under emulation (tens of minutes), so it is a bandwidth/emulation limit,
   not a missing network feature.
-- GPU system runner (`gpuvm-sys`) with zero-copy host RAM now measures **~0.9–1.2
-  guest MIPS** during Linux boot (`5,000,000` steps: `~4.5–5.5 s` kernel time; 60M-step
-  boot phase steady `~1.15–1.18 MIPS`, slice `32768`), up from ~0.6–0.8 MIPS before the
-  decode/cache optimizations (~1.5–2×). Profiling shows one active interpreter thread
-  (1 warp lane) is the bottleneck: each guest instruction costs ~1.2–2k GPU cycles
-  because dependent branches and shared-memory loads expose the full GPU pipeline
-  latency with no other warps to hide it (single-thread latency, not PCIe bandwidth:
-  keeping RAM in VRAM measured the same MIPS as zero-copy). The `nvidia-smi` 100 %
-  utilization is kernel-active time, not core occupancy. Meaningful further speedup
-  requires architectural work (persistent kernel + decoded-block/JIT translation or
-  SIMT batching across many vCPUs/VMs), not small tweaks. The system-mode ISA path is
-  identical to the CPU-tested path; the 12 ISA differential tests run on both GPU cache
-  modes and the CPU reference.
+- GPU system runner (`gpuvm-sys`) measures **~0.5–1.2 guest MIPS** depending on the
+  boot phase (`5,000,000` steps ~4.5–5.5 s; a later 60M-step phase steady ~1.15 MIPS,
+  slice `32768`), up from ~0.6–0.8 MIPS before the decode/cache optimizations
+  (~1.5–2×). An opt-in `-DGPUVM_PROFILE` build reports a Clock64 cycle breakdown:
+  `compute` (decode + handler bodies) ~50–80 %, `mem` (the memory-access path incl.
+  function-call/MMU/TLB logic) ~25–40 %, `fetch` ~13–19 %, `translate` <1 %. The
+  `mem` figure is not PCIe bandwidth: it stays ~34–40 % even when the whole guest RAM
+  is mirrored in VRAM, and a full VRAM mirror only moves total MIPS by ~4 % (noise).
+  The bottleneck is **single-warp latency** — one active interpreter thread exposes
+  the full GPU branch/shared-memory pipeline latency with no other warps to hide it,
+  costing ~1.2–2k cycles per guest instruction. `nvidia-smi` ~100 % utilization is
+  kernel-active time, not core occupancy. Meaningful further speedup needs architectural
+  work (persistent kernel + decoded-block/JIT translation or SIMT batching across many
+  vCPUs/VMs), not small tweaks.
+
+- **VRAM page cache (implemented, default on):** guest RAM stays canonical in host RAM;
+  the GPU executes against a VRAM mirror and only dirty pages are batched (contiguous
+  runs) back to host RAM / refreshed into VRAM at every slice boundary. Guest stores
+  mark pages via a device-side `dirty_map`; host device-model writes mark a host-side
+  dirty map. Measured effect is neutral (~0.62–0.65 MIPS either way) — it is a correct,
+  future-proof cache layer, but profiling confirms it is not the current bottleneck.
+  Disable with `GPUVM_VRAM_CACHE=0`.
 
 ## Not yet implemented / limitations
 

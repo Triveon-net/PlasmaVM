@@ -39,14 +39,26 @@ __global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states
   for (unsigned i = 0; i < gpuvm::A64State::ICACHE_LINES; ++i)
     sh.icache_tags[i] = gpuvm::A64State::ICACHE_INVALID_TAG;
   uint64_t steps = 0;
+#if defined(GPUVM_PROFILE)
+  unsigned long long cyc = 0;
+#endif
   while (steps < slice) {
+#if defined(GPUVM_PROFILE)
+    unsigned long long c0 = clock64();
+#endif
     bool cont = gpuvm::a64_step(sh);
+#if defined(GPUVM_PROFILE)
+    cyc += clock64() - c0;
+#endif
     ++steps;
     if (!cont) {
       if (sh.sys_mode && sh.trap == gpuvm::TRAP_NONE) continue; // exception delivered
       break;
     }
   }
+#if defined(GPUVM_PROFILE)
+  sh.prof_total_cycles += cyc;
+#endif
   states[idx] = sh;
   steps_done[idx] = steps;
 }
@@ -64,6 +76,8 @@ int main(int argc, char** argv) {
   gpuvm::HvVm vm;
   gpuvm::HvOptions& opt = vm.opt;
   uint64_t gpuSlice = 32768;
+  const char* vramEnv = getenv("GPUVM_VRAM_CACHE");
+  bool useVramCache = !(vramEnv && vramEnv[0] == '0');
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -147,6 +161,24 @@ int main(int argc, char** argv) {
     return rc;
   }
 
+  // VRAM page cache for guest RAM. Guest RAM stays canonical in host RAM; the
+  // GPU executes against a VRAM mirror and only the dirty pages are refreshed
+  // (host->VRAM, from host device writes) and written back (VRAM->host, from
+  // guest stores) at every slice boundary. Guest stores mark pages via the
+  // dirty_map pointer handed to the device state.
+  uint64_t nRamPages = (uint64_t)opt.ramSize >> 12;
+  uint8_t* vramMirror = nullptr;
+  uint8_t* devDirty = nullptr;
+  std::vector<uint8_t> hostDirty((size_t)nRamPages, 0);
+  std::vector<uint8_t> devDirtyHost((size_t)nRamPages, 0);
+  if (useVramCache) {
+    CUDA_CHECK(cudaMalloc((void**)&vramMirror, (size_t)opt.ramSize));
+    CUDA_CHECK(cudaMemcpy(vramMirror, hostRam, (size_t)opt.ramSize, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMalloc((void**)&devDirty, (size_t)nRamPages));
+    CUDA_CHECK(cudaMemset(devDirty, 0, (size_t)nRamPages));
+    vm.m.host_dirty_map = hostDirty.data();
+  }
+
   gpuvm::A64State* deviceState = nullptr;
   uint64_t* deviceSteps = nullptr;
   CUDA_CHECK(cudaMalloc((void**)&deviceState, sizeof(gpuvm::A64State)));
@@ -187,8 +219,25 @@ int main(int argc, char** argv) {
     uint64_t budget = opt.maxSteps - totalSteps;
     if (budget > gpuSlice) budget = gpuSlice;
 
+    // Refresh VRAM cache with host-dirtied pages (device model DMA writes).
+    // Dirty pages are batched into contiguous runs to avoid per-page copy
+    // launch overhead.
+    if (useVramCache) {
+      uint64_t i = 0;
+      while (i < nRamPages) {
+        if (!hostDirty[(size_t)i]) { ++i; continue; }
+        uint64_t start = i;
+        while (i < nRamPages && hostDirty[(size_t)i]) ++i;
+        size_t bytes = (size_t)((i - start) << 12);
+        CUDA_CHECK(cudaMemcpy(vramMirror + (start << 12), hostRam + (start << 12),
+                              bytes, cudaMemcpyHostToDevice));
+        memset(&hostDirty[(size_t)start], 0, (size_t)(i - start));
+      }
+    }
+
     gpuvm::A64State devCopy = vm.s;
-    devCopy.ram = devRam;
+    devCopy.ram = useVramCache ? vramMirror : devRam;
+    devCopy.dirty_map = useVramCache ? devDirty : nullptr;
     CUDA_CHECK(cudaMemcpy(deviceState, &devCopy, sizeof(gpuvm::A64State),
                           cudaMemcpyHostToDevice));
 
@@ -208,6 +257,24 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpy(&vm.s, deviceState, sizeof(gpuvm::A64State),
                           cudaMemcpyDeviceToHost));
     vm.s.ram = hostRam;
+    vm.s.dirty_map = nullptr;
+
+    // Write back guest-dirtied pages from VRAM to canonical host RAM.
+    if (useVramCache) {
+      CUDA_CHECK(cudaMemcpy(devDirtyHost.data(), devDirty, (size_t)nRamPages,
+                            cudaMemcpyDeviceToHost));
+      uint64_t i = 0;
+      while (i < nRamPages) {
+        if (!devDirtyHost[(size_t)i]) { ++i; continue; }
+        uint64_t start = i;
+        while (i < nRamPages && devDirtyHost[(size_t)i]) ++i;
+        size_t bytes = (size_t)((i - start) << 12);
+        CUDA_CHECK(cudaMemcpy(hostRam + (start << 12), vramMirror + (start << 12),
+                              bytes, cudaMemcpyDeviceToHost));
+      }
+      CUDA_CHECK(cudaMemset(devDirty, 0, (size_t)nRamPages));
+    }
+
     totalSteps += ran;
     if (ran == 0) break;
 
@@ -252,11 +319,26 @@ int main(int argc, char** argv) {
           "kernel_mips=%.2f slice=%llu\n",
           (unsigned long long)totalSteps, kernelMs, wallMs, mips,
           (unsigned long long)gpuSlice);
+#if defined(GPUVM_PROFILE)
+  if (totalSteps > 0) {
+    double per = (double)vm.s.prof_total_cycles / (double)totalSteps;
+    fprintf(stderr,
+            "gpuvm-sys: profile cycles/step=%.0f fetch=%.1f%% mem=%.1f%% translate=%.1f%% compute=%.1f%%\n",
+            per,
+            100.0 * (double)vm.s.prof_fetch_cycles / (double)vm.s.prof_total_cycles,
+            100.0 * (double)vm.s.prof_mem_cycles / (double)vm.s.prof_total_cycles,
+            100.0 * (double)vm.s.prof_translate_cycles / (double)vm.s.prof_total_cycles,
+            100.0 * (double)(vm.s.prof_total_cycles - vm.s.prof_fetch_cycles - vm.s.prof_mem_cycles) /
+                (double)vm.s.prof_total_cycles);
+  }
+#endif
   vm.finish_stats("gpuvm-sys", totalSteps, kernelMs, wallMs, mips);
   vm.cleanup();
 
   cudaFree(deviceSteps);
   cudaFree(deviceState);
+  if (vramMirror) cudaFree(vramMirror);
+  if (devDirty) cudaFree(devDirty);
   cudaFreeHost(hostRam);
   if (vm.m.reset_requested) {
     fprintf(stderr, "gpuvm-sys: reboot requested (PSCI SYSTEM_RESET), restarting VM\n");

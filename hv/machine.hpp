@@ -401,6 +401,10 @@ struct Machine {
   uint64_t disk_read_bytes = 0;
   uint64_t disk_write_bytes = 0;
 
+  // Optional host-side dirty map (byte per 4 KiB page) used by the GPU VRAM
+  // cache: host device writes mark pages so they can be refreshed into VRAM.
+  uint8_t* host_dirty_map = nullptr;
+
   // ----- RAM helpers -----
   uint8_t* ram_at(uint64_t pa, uint64_t len) {
     if (!ram || pa < ram_base) return nullptr;
@@ -424,6 +428,11 @@ struct Machine {
     uint8_t* p = ram_at(pa, len);
     if (!p) return false;
     memcpy(p, in, (size_t)len);
+    if (host_dirty_map) {
+      uint64_t page = (pa - ram_base) >> 12;
+      uint64_t last = (pa + len - 1 - ram_base) >> 12;
+      for (uint64_t i = page; i <= last; ++i) host_dirty_map[i] = 1;
+    }
     return true;
   }
   uint64_t ram_rd64(uint64_t pa) {
