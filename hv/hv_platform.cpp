@@ -21,7 +21,10 @@ int HvVm::init() {
     return 2;
   }
   uint64_t textOffset = gpuvm_rd64(kernel.data() + 8);
-  if (textOffset == 0) textOffset = 0x80000;
+  // Modern arm64 kernels have text_offset == 0 and must be placed at a 2 MiB
+  // aligned address; loading at 0x80000 makes the kernel's KASLR/virtual slide
+  // misaligned (and corrupts symbol/address expectations).
+  if (textOffset < 0x200000) textOffset = 0x200000;
   if (textOffset > opt.ramSize || kernel.size() > opt.ramSize - textOffset) {
     fprintf(stderr, "hv: kernel does not fit in RAM\n");
     return 2;

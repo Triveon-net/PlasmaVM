@@ -1216,6 +1216,37 @@ GPUVM_HD bool mem_excl_cas(A64State& s, uint64_t va, unsigned size, uint64_t exp
   return true;
 }
 
+// Store-release (STLR) must be serialized with the striped exclusive lock so
+// a concurrent LL/SC compare-and-swap cannot overwrite it mid-update.
+GPUVM_HD bool mem_excl_store(A64State& s, uint64_t va, unsigned size, uint64_t newv) {
+  if (s.sys_mode) {
+    if (size > 1u && ((unsigned)(va & 0xFFFULL) + size) > 0x1000u)
+      return mem_write(s, va, size, newv);
+    uint64_t pa = va;
+    if (s.sctlr_el1 & 1ULL) {
+      uint32_t dfsc = 0;
+      if (!a64_translate(s, va, true, false, pa, dfsc)) {
+        a64_data_abort(s, va, size, true, dfsc);
+        s.trap = TRAP_EXC_HANDLED;
+        return false;
+      }
+    }
+    if (!pa_in_ram(s, pa, size)) return mem_write(s, va, size, newv);
+    if (!s.smp_active) return pa_write(s, pa, size, newv);
+    gpuvm_lock_stripe(pa);
+    GPUVM_SYS_FENCE();
+    bool ok = pa_write(s, pa, size, newv);
+    gpuvm_unlock_stripe(pa);
+    return ok;
+  }
+  if (!s.smp_active) return pa_write(s, va, size, newv);
+  gpuvm_lock_stripe(va);
+  GPUVM_SYS_FENCE();
+  bool ok = pa_write(s, va, size, newv);
+  gpuvm_unlock_stripe(va);
+  return ok;
+}
+
 GPUVM_HD bool mem_write(A64State& s, uint64_t va, unsigned size, uint64_t v) {
   GPUVM_PROF_T0;
   s.prof_c_mem++;
@@ -4239,7 +4270,7 @@ GPUVM_HD bool a64_step(A64State& s) {
         write_gpr(s, rs, ok ? 0ULL : 1ULL, false, false);
       } else {
         if (s.smp_active) GPUVM_SYS_FENCE();
-        if (!mem_write(s, addr, nbytes, v)) GV_FAULT(addr);
+        if (!mem_excl_store(s, addr, nbytes, v)) GV_FAULT(addr);
       }
     }
     return true;
