@@ -195,6 +195,18 @@ int main(int argc, char** argv) {
 
   uint64_t elapsed = hv_now_ns() - t0;
   double mips = elapsed > 0 ? ((double)steps / ((double)elapsed / 1e9)) / 1e6 : 0.0;
+#if defined(GPUVM_HIST)
+  {
+    uint64_t tot = 0;
+    for (int i = 0; i < 43; ++i) tot += g_a64_hist[i];
+    fprintf(stderr, "HIST total=%llu\n", (unsigned long long)tot);
+    for (int i = 1; i < 43; ++i) {
+      if (!g_a64_hist[i]) continue;
+      fprintf(stderr, "HIST %-14s %12llu %6.2f%%\n", g_a64_hist_names[i],
+              (unsigned long long)g_a64_hist[i], 100.0 * (double)g_a64_hist[i] / (double)tot);
+    }
+  }
+#endif
   vm.finish_stats("hv", steps, (double)elapsed / 1e6, (double)elapsed / 1e6, mips);
   vm.cleanup();
   if (m.reset_requested) {

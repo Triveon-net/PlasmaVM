@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "a64_isa.hpp"
+#include "gpu_fast.hpp"
 #include "hv_platform.hpp"
 
 #define CUDA_CHECK(call)                                                                  \
@@ -27,13 +28,8 @@
     }                                                                                     \
   } while (0)
 
-// One block per vCPU; thread 0 of each block executes its vCPU against a
-// per-block shared-memory state (fast path). Threads 1..31 of each block idle.
-// This keeps each vCPU on the fast shared-memory path while running many vCPUs
-// concurrently (one block = one vCPU = one CUDA core lane, 1 warp reserved).
-__device__ uint64_t g_wild_src = 0;
-__device__ uint64_t g_wild_dst = 0;
-
+// One block per vCPU; thread 0 of the block runs the GPU-native fast path
+// (hot scalar state in registers, GPRs in shared A64State). Inactive lanes idle.
 __global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states,
                                                          int nvcpus, uint64_t slice,
                                                          uint64_t* steps_done,
@@ -42,26 +38,49 @@ __global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states
   int idx = blockIdx.x;
   if (idx >= nvcpus || threadIdx.x != 0) return;
   sh = states[idx];
-  if (!sh.running) { steps_done[idx] = 0; return; }
+  uint64_t steps = 0;
+  if (!sh.running) {
+    steps_done[idx] = 0;
+    return;
+  }
   for (unsigned i = 0; i < gpuvm::A64State::ICACHE_LINES; ++i)
     sh.icache_tags[i] = gpuvm::A64State::ICACHE_INVALID_TAG;
-  uint64_t steps = 0;
-  while (steps < slice) {
-    uint64_t prev_pc = sh.pc;
-    if (idx == 0 && trace_pc) trace_pc[steps & 1023u] = sh.pc;
-    bool cont = gpuvm::a64_step(sh);
-    ++steps;
-    if (idx == 0 && sh.pc >= 0xffff800009130000ULL && sh.pc < 0xffff80000b000000ULL &&
-        !(prev_pc >= 0xffff800009130000ULL && prev_pc < 0xffff80000b000000ULL)) {
-      g_wild_src = prev_pc;
-      g_wild_dst = sh.pc;
-      break;
-    }
-    if (!cont) {
-      if (sh.sys_mode && sh.trap == gpuvm::TRAP_NONE) continue; // exception delivered
-      break;
-    }
+  (void)trace_pc;
+  if (sh.trap != gpuvm::TRAP_NONE) {
+    states[idx] = sh;
+    steps_done[idx] = 1;
+    return;
   }
+  if (!sh.sys_mode) {
+    while (steps < slice) {
+      bool cont = gpuvm::gpu_a64_step_slow(sh);
+      ++steps;
+      if (!cont && !(sh.sys_mode && sh.trap == gpuvm::TRAP_NONE)) break;
+    }
+    states[idx] = sh;
+    steps_done[idx] = steps;
+    return;
+  }
+  gpuvm::FastState<true> f{};
+  gpuvm::fast_load<true>(sh, f);
+#if defined(GPUVM_PROFILE)
+  uint64_t prof_acc = 0;
+#endif
+  while (steps < slice) {
+#if defined(GPUVM_PROFILE)
+    uint64_t _t0 = clock64();
+#endif
+    bool cont = gpuvm::fast_step<true>(sh, f);
+#if defined(GPUVM_PROFILE)
+    prof_acc += clock64() - _t0;
+#endif
+    ++steps;
+    if (!cont) break;
+  }
+#if defined(GPUVM_PROFILE)
+  sh.prof_total_cycles += prof_acc;
+#endif
+  gpuvm::fast_sync_to<true>(sh, f);
   states[idx] = sh;
   steps_done[idx] = steps;
 }
@@ -377,6 +396,10 @@ int main(int argc, char** argv) {
             100.0 * (double)vm.s.prof_translate_cycles / (double)vm.s.prof_total_cycles,
             100.0 * (double)(vm.s.prof_total_cycles - vm.s.prof_fetch_cycles - vm.s.prof_mem_cycles) /
                 (double)vm.s.prof_total_cycles);
+    fprintf(stderr, "gpuvm-sys: fastdbg");
+    for (int di = 0; di < 72; ++di)
+      fprintf(stderr, " %d=%.4f", di, (double)vm.s.fast_dbg[di] / (double)totalSteps);
+    fprintf(stderr, "\n");
   }
 #endif
   vm.finish_stats("gpuvm-sys", totalSteps, kernelMs, wallMs, mips);

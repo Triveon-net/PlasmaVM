@@ -57,7 +57,7 @@ enum TrapReason : uint32_t {
 };
 
 struct A64State {
-  uint64_t x[31];
+  uint64_t x[32];  // x[31] is a permanent zero slot for branchless fast-path access
   uint64_t sp;
   uint64_t pc;
   uint32_t nzcv; // N=8, Z=4, C=2, V=1
@@ -139,6 +139,10 @@ struct A64State {
   uint64_t prof_fetch_cycles;
   uint64_t prof_mem_cycles;
   uint64_t prof_translate_cycles;
+  uint64_t prof_c_mem;
+  uint64_t prof_c_slow;
+  uint64_t prof_c_simd;
+  uint64_t prof_c_step;
   // Direct-mapped software TLB (keyed by 4 KiB VA page; flushed on TLBI and
   // on TTBR/TCR/SCTLR updates). Flags: bit0 valid, bit1 AP[1] (EL0 access),
   // bit2 AP[2] (read-only), bit3 UXN, bit4 PXN, bit5 DBM, bits6-7 level.
@@ -165,10 +169,15 @@ struct A64State {
   static constexpr uint32_t ICACHE_INVALID_TAG = 0xFFFFFFFFu;
   alignas(16) uint32_t icache_words[ICACHE_LINES][ICACHE_LINE_WORDS];
   uint32_t icache_tags[ICACHE_LINES];
+  // Fast-path current instruction line (128 bytes). Kept separate from the
+  // shared icache so the slow interpreter's invalidation never touches it.
+  alignas(16) uint32_t fast_line[32];
+  // Optional fast-path debug counters (GPUVM_PROFILE builds).
+  uint64_t fast_dbg[72];
 };
 
 GPUVM_HD void a64_init(A64State& s) {
-  for (int i = 0; i < 31; ++i) s.x[i] = 0;
+  for (int i = 0; i < 32; ++i) s.x[i] = 0;
   s.sp = 0;
   s.pc = 0;
   s.nzcv = 0;
@@ -248,6 +257,11 @@ GPUVM_HD void a64_init(A64State& s) {
   s.prof_fetch_cycles = 0;
   s.prof_mem_cycles = 0;
   s.prof_translate_cycles = 0;
+  s.prof_c_mem = 0;
+  s.prof_c_slow = 0;
+  s.prof_c_simd = 0;
+  s.prof_c_step = 0;
+  for (int i = 0; i < 72; ++i) s.fast_dbg[i] = 0;
   for (unsigned i = 0; i < A64State::TLB_SIZE; ++i) {
     s.tlb_va[i] = 0;
     s.tlb_pa[i] = 0;
@@ -810,6 +824,7 @@ GPUVM_HD bool a64_fetch(A64State& s, uint64_t va, uint32_t& inst) {
   // Inline hot path: instruction line cache hit (MMU off, or MMU on with the
   // VA->PA fetch cache already warm). No noinline call here, so the compiler
   // can keep s.pc and other hot scalars in registers across instructions.
+  GPUVM_PROF_T0;
   uint64_t pa;
   if (s.sctlr_el1 & 1ULL) {
     uint64_t va_page = va & ~0xFFFULL;
@@ -825,6 +840,7 @@ GPUVM_HD bool a64_fetch(A64State& s, uint64_t va, uint32_t& inst) {
   unsigned li = ln & (A64State::ICACHE_LINES - 1u);
   if (s.icache_tags[li] == ln) {
     inst = s.icache_words[li][(unsigned)((pa >> 2) & (A64State::ICACHE_LINE_WORDS - 1u))];
+    GPUVM_PROF_TICK(s, prof_fetch_cycles);
     return true;
   }
   return a64_fetch_slow(s, va, inst);
@@ -832,6 +848,7 @@ GPUVM_HD bool a64_fetch(A64State& s, uint64_t va, uint32_t& inst) {
 
 GPUVM_NOINLINE bool a64_fetch_slow(A64State& s, uint64_t va, uint32_t& inst) {
   GPUVM_PROF_T0;
+  s.prof_c_slow++;
   uint64_t pa = va;
   if (s.sctlr_el1 & 1ULL) {
     uint32_t dfsc = 0;
@@ -923,10 +940,13 @@ GPUVM_NOINLINE bool mem_read1(A64State& s, uint64_t va, unsigned size, uint64_t&
 }
 
 GPUVM_HD bool mem_read(A64State& s, uint64_t va, unsigned size, uint64_t& out) {
+  GPUVM_PROF_T0;
+  s.prof_c_mem++;
   if (s.sys_mode && s.mmio_done && !s.mmio_write && s.mmio_va == va &&
       s.mmio_size == size) {
     out = s.mmio_rdata;
     s.mmio_done = 0;
+    GPUVM_PROF_TICK(s, prof_mem_cycles);
     return true;
   }
   if (s.sys_mode) {
@@ -938,10 +958,15 @@ GPUVM_HD bool mem_read(A64State& s, uint64_t va, unsigned size, uint64_t& out) {
       if (!a64_translate(s, va, false, false, pa, dfsc)) {
         a64_data_abort(s, va, size, false, dfsc);
         s.trap = TRAP_EXC_HANDLED;
+        GPUVM_PROF_TICK(s, prof_mem_cycles);
         return false;
       }
     }
-    if (pa_in_ram(s, pa, size)) return pa_read(s, pa, size, out);
+    if (pa_in_ram(s, pa, size)) {
+      bool ok = pa_read(s, pa, size, out);
+      GPUVM_PROF_TICK(s, prof_mem_cycles);
+      return ok;
+    }
     s.trap = TRAP_MMIO;
     s.mmio_va = va;
     s.mmio_pa = pa;
@@ -949,9 +974,12 @@ GPUVM_HD bool mem_read(A64State& s, uint64_t va, unsigned size, uint64_t& out) {
     s.mmio_write = 0;
     s.mmio_val = 0;
     s.mmio_done = 0;
+    GPUVM_PROF_TICK(s, prof_mem_cycles);
     return false;
   }
-  return pa_read(s, va, size, out);
+  bool ok = pa_read(s, va, size, out);
+  GPUVM_PROF_TICK(s, prof_mem_cycles);
+  return ok;
 }
 
 GPUVM_NOINLINE bool mem_write1(A64State& s, uint64_t va, unsigned size, uint64_t v) {
@@ -984,9 +1012,12 @@ GPUVM_NOINLINE bool mem_write1(A64State& s, uint64_t va, unsigned size, uint64_t
 }
 
 GPUVM_HD bool mem_write(A64State& s, uint64_t va, unsigned size, uint64_t v) {
+  GPUVM_PROF_T0;
+  s.prof_c_mem++;
   if (s.sys_mode && s.mmio_done && s.mmio_write && s.mmio_va == va &&
       s.mmio_size == size) {
     s.mmio_done = 0;
+    GPUVM_PROF_TICK(s, prof_mem_cycles);
     return true;
   }
   if (s.sys_mode) {
@@ -998,10 +1029,15 @@ GPUVM_HD bool mem_write(A64State& s, uint64_t va, unsigned size, uint64_t v) {
       if (!a64_translate(s, va, true, false, pa, dfsc)) {
         a64_data_abort(s, va, size, true, dfsc);
         s.trap = TRAP_EXC_HANDLED;
+        GPUVM_PROF_TICK(s, prof_mem_cycles);
         return false;
       }
     }
-    if (pa_in_ram(s, pa, size)) return pa_write(s, pa, size, v);
+    if (pa_in_ram(s, pa, size)) {
+      bool ok = pa_write(s, pa, size, v);
+      GPUVM_PROF_TICK(s, prof_mem_cycles);
+      return ok;
+    }
     s.trap = TRAP_MMIO;
     s.mmio_va = va;
     s.mmio_pa = pa;
@@ -1009,9 +1045,12 @@ GPUVM_HD bool mem_write(A64State& s, uint64_t va, unsigned size, uint64_t v) {
     s.mmio_write = 1;
     s.mmio_val = v;
     s.mmio_done = 0;
+    GPUVM_PROF_TICK(s, prof_mem_cycles);
     return false;
   }
-  return pa_write(s, va, size, v);
+  bool ok = pa_write(s, va, size, v);
+  GPUVM_PROF_TICK(s, prof_mem_cycles);
+  return ok;
 }
 
 // ---------- registers / flags ----------
@@ -1164,6 +1203,7 @@ GPUVM_HD uint32_t sysreg_key(uint32_t op0, uint32_t op1, uint32_t crn, uint32_t 
 }
 
 GPUVM_NOINLINE bool a64_step_simd_fp(A64State& s, uint32_t inst, uint64_t cur_pc) {
+  s.prof_c_simd++;
 #define GV_UNDEF() do {                                                                   \
     if (s.sys_mode) {                                                                     \
       s.undef_pc = cur_pc;                                                                \
@@ -3058,6 +3098,74 @@ GPUVM_NOINLINE bool a64_step_simd_fp(A64State& s, uint32_t inst, uint64_t cur_pc
 #undef GV_FAULT
 }
 
+#if defined(GPUVM_HIST) && !defined(__CUDA_ARCH__)
+inline uint64_t g_a64_hist[64] = {};
+inline const char* g_a64_hist_names[64] = {
+  "ERR", "b_bl", "b_cond", "cbz", "tbz", "br_blr_ret", "ldr_lit", "ldr_str_uimm",
+  "ldr_str_imm9", "ldr_str_reg", "ldp_stp", "ldx_stx", "adr_adrp",
+  "addsub_imm", "addsub_reg", "addsub_ext", "addsub_carry", "mov_wide",
+  "logic_imm", "logic_reg", "bitfield", "extract", "csel", "ccmp",
+  "dp_2src", "dp_3src", "dp_1src", "mrs_msr", "hint_nop", "barrier",
+  "daif", "wfi", "spsel", "sys_msr", "svc_brk", "other",
+  "simd_fp", "atomic", "ldst_other", "load_uimm", "store_uimm", "ldp", "stp"
+};
+inline void a64_hist_count(uint32_t inst, uint32_t el) {
+  auto& h = g_a64_hist;
+  int c = 35;
+  uint32_t op0 = (inst >> 25) & 0xFu;
+  if ((inst & 0x7C000000u) == 0x14000000u) c = 1;
+  else if (op0 == 0xA || op0 == 0xB) {
+    if ((inst & 0xFF000010u) == 0x54000000u) c = 2;
+    else if ((inst & 0x7E000000u) == 0x34000000u) c = 3;
+    else if ((inst & 0x7E000000u) == 0x36000000u) c = 4;
+    else if ((inst & 0xFE000000u) == 0xD6000000u) c = 5;
+    else if ((inst & 0xFFD00000u) == 0xD5100000u) c = 27;
+    else if (inst == 0xD503207Fu || inst == 0xD503205Fu) c = 31;
+    else if ((inst & 0xFFFFF01Fu) == 0xD503201Fu) c = 28;
+    else if ((inst & 0xFFFFF000u) == 0xD5033000u) c = 29;
+    else if ((inst & 0xFFFFF0FFu) == 0xD50340DFu || (inst & 0xFFFFF0FFu) == 0xD50340FFu) c = 30;
+    else if ((inst & 0xFFFFFEFFu) == 0xD50040BFu) c = 32;
+    else if ((inst & 0xFFC00000u) == 0xD5000000u) c = 33;
+    else if ((inst & 0xFFE0001Fu) == 0xD4000001u || (inst & 0xFFE0001Fu) == 0xD4200000u) c = 34;
+    else c = 35;
+  } else if (op0 == 0x8 || op0 == 0x9) {
+    if ((inst & 0x1F000000u) == 0x10000000u) c = 12;
+    else if ((inst & 0x1F000000u) == 0x11000000u) c = 13;
+    else if ((inst & 0x1F800000u) == 0x12800000u) c = 17;
+    else if ((inst & 0x1F800000u) == 0x12000000u) c = 18;
+    else if ((inst & 0x1F800000u) == 0x13000000u) c = 20;
+    else if ((inst & 0x1F800000u) == 0x13800000u) c = 21;
+  } else if (op0 == 0x5) {
+    if ((inst & 0x1F000000u) == 0x0A000000u) c = 19;
+    else if ((inst & 0x1F000000u) == 0x0B000000u) c = ((inst>>21)&1u) ? 15 : 14;
+  } else if (op0 == 0xD) {
+    if ((inst & 0x1FE0FC00u) == 0x1A000000u) c = 16;
+    else if ((inst & 0x1FE00000u) == 0x1A800000u) c = 22;
+    else if ((inst & 0x1FE00000u) == 0x1A400000u) c = 23;
+    else if ((inst & 0x5FE00000u) == 0x1AC00000u) c = 24;
+    else if ((inst & 0x1F000000u) == 0x1B000000u) c = 25;
+    else if ((inst & 0x5FE00000u) == 0x1B200000u) c = 26;
+    else if ((inst & 0x5FE00000u) == 0x1BC00000u) c = 26;
+  } else if (op0 == 0xC) {
+    if ((inst & 0x3F000000u) == 0x18000000u) c = 6;
+    else if ((inst & 0x3F200C00u) == 0x38200000u) c = 37;
+    else if ((inst & 0x3E000000u) == 0x38000000u) {
+      if (((inst >> 24) & 3u) == 1u) c = (((inst >> 22) & 1u) ? 39 : 40);
+      else if (((inst >> 24) & 3u) == 0u && (((inst >> 21) & 1u) == 0u)) c = 8;
+      else if (((inst >> 24) & 3u) == 0u && (((inst >> 21) & 1u) != 0u)) c = 9;
+      else c = 38;
+    } else c = 38;
+  } else if (op0 == 0x4) {
+    if ((inst & 0x3E000000u) == 0x28000000u) c = (((inst >> 22) & 1u) ? 41 : 42);
+    else if (((inst >> 24) & 0x3Fu) == 0x08u) c = 11;
+  } else if (op0 == 0x6 || op0 == 0x7 || op0 == 0xE || op0 == 0xF) {
+    c = 36;
+  }
+  h[c]++;
+  (void)el;
+}
+#endif
+
 // Executes one instruction. Returns true if execution continues; on a trap
 // returns false and leaves s.pc pointing at the trapping instruction.
 GPUVM_HD bool a64_step(A64State& s) {
@@ -3086,6 +3194,9 @@ GPUVM_HD bool a64_step(A64State& s) {
   uint64_t cur_pc = s.pc;
   s.insn_pc = cur_pc;
   s.pc = cur_pc + 4;
+#if defined(GPUVM_HIST) && !defined(__CUDA_ARCH__)
+  a64_hist_count(inst, s.el);
+#endif
 
 #define GV_UNDEF() do {                                                                   \
     if (s.sys_mode) {                                                                     \

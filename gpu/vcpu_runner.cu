@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include "a64_isa.hpp"
+#include "gpu_fast.hpp"
 
 #define CUDA_CHECK(call)                                                                  \
   do {                                                                                    \
@@ -33,24 +34,26 @@
 __global__ void __launch_bounds__(32, 1)
 vcpu_run_kernel(gpuvm::A64State* states, int num_vcpus, uint64_t max_steps,
                 uint64_t* steps_done) {
-  // Keep the CPU state in shared memory (latency/bandwidth vs per-thread local
-  // memory), same layout as the system-mode kernel.
   __shared__ gpuvm::A64State sh;
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= num_vcpus) return;
-
+  int idx = blockIdx.x;
+  if (idx >= num_vcpus || threadIdx.x != 0) return;
   sh = states[idx];
   for (unsigned i = 0; i < gpuvm::A64State::ICACHE_LINES; ++i)
     sh.icache_tags[i] = gpuvm::A64State::ICACHE_INVALID_TAG;
   uint64_t steps = 0;
-  while (steps < max_steps) {
-    bool cont = gpuvm::a64_step(sh);
-    ++steps;
-    if (!cont) {
-      if (sh.sys_mode && sh.trap == gpuvm::TRAP_NONE) continue; // exception delivered
-      break;
-    }
+  if (sh.trap != gpuvm::TRAP_NONE) {
+    states[idx] = sh;
+    steps_done[idx] = 1;
+    return;
   }
+  gpuvm::FastState<false> f{};
+  gpuvm::fast_load<false>(sh, f);
+  while (steps < max_steps) {
+    bool cont = gpuvm::fast_step<false>(sh, f);
+    ++steps;
+    if (!cont) break;
+  }
+  gpuvm::fast_sync_to<false>(sh, f);
   states[idx] = sh;
   steps_done[idx] = steps;
 }
@@ -181,7 +184,7 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaEventCreate(&evStart));
     CUDA_CHECK(cudaEventCreate(&evStop));
     CUDA_CHECK(cudaEventRecord(evStart));
-    vcpu_run_kernel<<<1, 1>>>(deviceState, 1, budget, deviceSteps);
+    vcpu_run_kernel<<<1, 32>>>(deviceState, 1, budget, deviceSteps);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(evStop));
     CUDA_CHECK(cudaEventSynchronize(evStop));
