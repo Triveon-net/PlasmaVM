@@ -296,27 +296,6 @@ int main(int argc, char** argv) {
         vm.vcpu(i).ram = hostRam;
         vm.vcpu(i).dirty_map = nullptr;
       }
-
-      // Wild-jump detector: kernel text is _text.._etext (0xffff800008000000..
-      // 0xffff800009130000). Executing from the data/bss region means the guest
-      // jumped into non-code (mis-emulated branch/return). Physical addresses
-      // (early boot, MMU off) are normal and must not trip this.
-      if (deviceTrace && vm.s.pc >= 0xffff800009130000ULL && vm.s.pc < 0xffff80000b000000ULL) {
-        uint64_t wsrc = 0, wdst = 0;
-        CUDA_CHECK(cudaMemcpyFromSymbol(&wsrc, g_wild_src, sizeof(uint64_t)));
-        CUDA_CHECK(cudaMemcpyFromSymbol(&wdst, g_wild_dst, sizeof(uint64_t)));
-        uint64_t finalSteps = (runCount > 0) ? hostSteps[0] : 0;
-        fprintf(stderr,
-                "gpuvm-sys: WILD PC 0x%llx at step %llu\n"
-                "gpuvm-sys:   faulting insn pc=0x%llx -> dst=0x%llx\n",
-                (unsigned long long)vm.s.pc, (unsigned long long)totalSteps,
-                (unsigned long long)wsrc, (unsigned long long)wdst);
-        for (int t = 0; t < 32; ++t) {
-          uint64_t p = hostTrace[(size_t)((finalSteps - 32 + t) & 1023)];
-          fprintf(stderr, "  [%d] pc=0x%llx\n", t, (unsigned long long)p);
-        }
-        exit(3);
-      }
     }
 
     // Write back guest-dirtied pages from VRAM to canonical host RAM.
