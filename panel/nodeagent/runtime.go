@@ -51,13 +51,19 @@ func RuntimeConfigFromEnv() RuntimeConfig {
 			bin = "hv/hv"
 		}
 	}
+	bootArgs := strings.TrimSpace(os.Getenv("GPUVM_BOOTARGS"))
+	if bootArgs == "" {
+		// earlycon makes the guest kernel print to the PL011 very early, so the
+		// panel console shows boot progress instead of staying empty for minutes.
+		bootArgs = "console=ttyAMA0,115200 earlycon=pl011,0x09000000 loglevel=7 root=/dev/vda rw rootwait panic=-1"
+	}
 	return RuntimeConfig{
 		Backend:   backend,
 		Bin:       bin,
 		Kernel:    strings.TrimSpace(os.Getenv("GPUVM_KERNEL")),
 		Initrd:    strings.TrimSpace(os.Getenv("GPUVM_INITRD")),
 		ImagesDir: getEnv("GPUVM_IMAGES_DIR", "/var/lib/gpuvm/images"),
-		BootArgs:  strings.TrimSpace(os.Getenv("GPUVM_BOOTARGS")),
+		BootArgs:  bootArgs,
 		ExtraArgs: strings.Fields(os.Getenv("GPUVM_EXTRA_ARGS")),
 		Net:       getEnv("GPUVM_NET", "1") != "0",
 		Rng:       getEnv("GPUVM_RNG", "1") != "0",
@@ -87,8 +93,10 @@ type vmProcess struct {
 	consoleTotal   uint64
 	reportedOffset uint64
 
-	// Live process metrics sampled from /proc/<pid>.
+	// Live process metrics sampled from /proc/<pid> and GPU telemetry.
 	cpuPercent     float64
+	gpuPercent     float64
+	gpuMemMB       int
 	ramUsedMB      int
 	diskReadBytes  uint64
 	diskWriteBytes uint64
@@ -130,13 +138,37 @@ func (r *Runtime) Images() []string {
 
 // Runtime supervises real gpuvm VM processes on one node.
 type Runtime struct {
-	mu    sync.Mutex
-	cfg   RuntimeConfig
-	procs map[string]*vmProcess
+	mu     sync.Mutex
+	cfg    RuntimeConfig
+	procs  map[string]*vmProcess
+	gpuMem map[int]int // pid -> GPU memory used (MiB), refreshed by node agent
 }
 
 func NewRuntime(cfg RuntimeConfig) *Runtime {
-	return &Runtime{cfg: cfg, procs: map[string]*vmProcess{}}
+	return &Runtime{cfg: cfg, procs: map[string]*vmProcess{}, gpuMem: map[int]int{}}
+}
+
+// SetGPUUsage updates the pid -> GPU memory map from nvidia-smi.
+func (r *Runtime) SetGPUUsage(usage map[int]int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gpuMem = make(map[int]int, len(usage))
+	for pid, mb := range usage {
+		r.gpuMem[pid] = mb
+	}
+}
+
+// RunningPids returns the PIDs of currently running VM processes.
+func (r *Runtime) RunningPids() []int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]int, 0, len(r.procs))
+	for _, p := range r.procs {
+		if p.running && p.cmd != nil && p.cmd.Process != nil {
+			out = append(out, p.cmd.Process.Pid)
+		}
+	}
+	return out
 }
 
 func (r *Runtime) getOrCreateLocked(id string, spec model.VMCommand) *vmProcess {
@@ -332,12 +364,15 @@ func (r *Runtime) startLocked(p *vmProcess) {
 	p.running = true
 	p.status = model.VMStatusRunning
 	p.mips = 0
+	p.steps = 0
 	p.pc = ""
 	p.stderrTail = nil
 	p.consoleBuf = nil
 	p.consoleTotal = 0
 	p.reportedOffset = 0
 	p.cpuPercent = 0
+	p.gpuPercent = 0
+	p.gpuMemMB = 0
 	p.ramUsedMB = 0
 	p.diskReadBytes = 0
 	p.diskWriteBytes = 0
@@ -423,6 +458,17 @@ func (r *Runtime) handleTelemetryLine(p *vmProcess, line string) {
 	if v, ok := kv["pc"]; ok {
 		p.pc = v
 	}
+	if v, ok := kv["gpu_busy"]; ok {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			if f < 0 {
+				f = 0
+			}
+			if f > 100 {
+				f = 100
+			}
+			p.gpuPercent = f
+		}
+	}
 	readBytes, readOK := parseUintField(kv["disk_read"])
 	writeBytes, writeOK := parseUintField(kv["disk_write"])
 	if readOK || writeOK {
@@ -470,6 +516,8 @@ func (r *Runtime) waitProcess(p *vmProcess, c *exec.Cmd) {
 	p.stdin = nil
 	p.running = false
 	p.cpuPercent = 0
+	p.gpuPercent = 0
+	p.gpuMemMB = 0
 	p.ramUsedMB = 0
 	p.diskReadBps = 0
 	p.diskWriteBps = 0
@@ -561,10 +609,14 @@ func readProcessMetrics(pid int) (ticks uint64, ticksOK bool, rssMB int, rssOK b
 func (r *Runtime) sampleLocked(p *vmProcess, now time.Time) {
 	if !p.running || p.cmd == nil || p.cmd.Process == nil {
 		p.cpuPercent = 0
+		p.gpuPercent = 0
+		p.gpuMemMB = 0
 		p.ramUsedMB = 0
 		return
 	}
-	ticks, ticksOK, rssMB, rssOK := readProcessMetrics(p.cmd.Process.Pid)
+	pid := p.cmd.Process.Pid
+	p.gpuMemMB = r.gpuMem[pid]
+	ticks, ticksOK, rssMB, rssOK := readProcessMetrics(pid)
 	if rssOK {
 		p.ramUsedMB = rssMB
 	}
@@ -612,6 +664,8 @@ func (r *Runtime) reportLocked(p *vmProcess, now time.Time) model.HeartbeatVM {
 		Steps:          p.steps,
 		PC:             p.pc,
 		CPUPercent:     p.cpuPercent,
+		GPUPercent:     p.gpuPercent,
+		GPUMemMB:       p.gpuMemMB,
 		RAMUsedMB:      p.ramUsedMB,
 		DiskReadBytes:  p.diskReadBytes,
 		DiskWriteBytes: p.diskWriteBytes,

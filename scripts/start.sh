@@ -90,7 +90,7 @@ if [ -z "$IMAGES_DIR" ]; then
   fi
 fi
 
-BOOTARGS="${GPUVM_BOOTARGS:-console=ttyAMA0,115200 loglevel=4 root=/dev/vda rw rootwait panic=-1}"
+BOOTARGS="${GPUVM_BOOTARGS:-console=ttyAMA0,115200 earlycon=pl011,0x09000000 loglevel=7 root=/dev/vda rw rootwait panic=-1}"
 NODE_HTTP_ADDR="${NODE_HTTP_ADDR:-127.0.0.1:7444}"
 NODE_ID="${NODE_ID:-$(hostname)}"
 NODE_NAME="${NODE_NAME:-$NODE_ID}"

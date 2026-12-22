@@ -506,6 +506,8 @@ func (s *Store) recomputeLocked() {
 		if vm.Status != model.VMStatusRunning {
 			vm.ThroughputMips = 0
 			vm.CPUPercent = 0
+			vm.GPUPercent = 0
+			vm.GPUMemMB = 0
 			vm.RAMUsedMB = 0
 			vm.DiskReadBps = 0
 			vm.DiskWriteBps = 0
@@ -1267,6 +1269,8 @@ func (s *Store) HeartbeatNodeFull(id string, hb model.HeartbeatRequest) (model.N
 			vm.CPUPercent = 0
 		}
 		if vm.Status == model.VMStatusRunning {
+			vm.GPUPercent = clamp(rep.GPUPercent, 0, 100)
+			vm.GPUMemMB = rep.GPUMemMB
 			vm.RAMUsedMB = rep.RAMUsedMB
 			vm.DiskReadBytes = rep.DiskReadBytes
 			vm.DiskWriteBytes = rep.DiskWriteBytes
@@ -1297,6 +1301,8 @@ func (s *Store) HeartbeatNodeFull(id string, hb model.HeartbeatRequest) (model.N
 			case model.VMStatusStopped:
 				vm.ThroughputMips = 0
 				vm.CPUPercent = 0
+				vm.GPUPercent = 0
+				vm.GPUMemMB = 0
 				vm.RAMUsedMB = 0
 				vm.DiskReadBps = 0
 				vm.DiskWriteBps = 0
@@ -1305,6 +1311,8 @@ func (s *Store) HeartbeatNodeFull(id string, hb model.HeartbeatRequest) (model.N
 			case model.VMStatusError:
 				vm.ThroughputMips = 0
 				vm.CPUPercent = 0
+				vm.GPUPercent = 0
+				vm.GPUMemMB = 0
 				vm.RAMUsedMB = 0
 				vm.DiskReadBps = 0
 				vm.DiskWriteBps = 0

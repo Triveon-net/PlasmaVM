@@ -114,6 +114,11 @@ func main() {
 			}
 
 			if registered {
+				if len(runtime.RunningPids()) > 0 {
+					if usage, err := nodeagent.DetectComputeApps(ctx); err == nil {
+						runtime.SetGPUUsage(usage)
+					}
+				}
 				hb := model.HeartbeatRequest{
 					CPUPercent: readCPUPercent(),
 					MemUsedMB:  readMemUsedMB(),

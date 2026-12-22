@@ -89,6 +89,8 @@ type VM struct {
 	BootCount      int       `json:"boot_count"`
 	ThroughputMips float64   `json:"throughput_mips"`
 	CPUPercent     float64   `json:"cpu_percent"`
+	GPUPercent     float64   `json:"gpu_percent"`
+	GPUMemMB       int       `json:"gpu_mem_mb"`
 	RAMUsedMB      int       `json:"ram_used_mb"`
 	DiskReadBytes  uint64    `json:"disk_read_bytes"`
 	DiskWriteBytes uint64    `json:"disk_write_bytes"`
@@ -196,6 +198,8 @@ type HeartbeatVM struct {
 	Steps          uint64   `json:"steps"`
 	PC             string   `json:"pc,omitempty"`
 	CPUPercent     float64  `json:"cpu_percent,omitempty"`
+	GPUPercent     float64  `json:"gpu_percent,omitempty"`
+	GPUMemMB       int      `json:"gpu_mem_mb,omitempty"`
 	RAMUsedMB      int      `json:"ram_used_mb,omitempty"`
 	DiskReadBytes  uint64   `json:"disk_read_bytes,omitempty"`
 	DiskWriteBytes uint64   `json:"disk_write_bytes,omitempty"`

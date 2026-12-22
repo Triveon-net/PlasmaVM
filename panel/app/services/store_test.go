@@ -651,6 +651,7 @@ func TestRealModeVMRuntimeLifecycle(t *testing.T) {
 		VMs: []model.HeartbeatVM{{
 			ID: vm.ID, Status: model.VMStatusRunning, Mips: 3.25, Steps: 123456,
 			PC: "0xffff800008000000", Backend: "cpu", CPUPercent: 42.5,
+			GPUPercent: 88.5, GPUMemMB: 256,
 			RAMUsedMB: 310, DiskReadBytes: 4096, DiskWriteBytes: 8192,
 			DiskReadBps: 1024, DiskWriteBps: 2048,
 			Console: []string{"[    0.000000] Booting Linux", "login:"},
@@ -668,7 +669,8 @@ func TestRealModeVMRuntimeLifecycle(t *testing.T) {
 		got.PC != "0xffff800008000000" || got.Backend != "cpu" || len(got.Console) != 2 {
 		t.Fatalf("real VM telemetry/console not stored: %+v", got)
 	}
-	if got.CPUPercent != 42.5 || got.RAMUsedMB != 310 || got.DiskReadBytes != 4096 ||
+	if got.CPUPercent != 42.5 || got.GPUPercent != 88.5 || got.GPUMemMB != 256 ||
+		got.RAMUsedMB != 310 || got.DiskReadBytes != 4096 ||
 		got.DiskWriteBytes != 8192 || got.DiskReadBps != 1024 || got.DiskWriteBps != 2048 {
 		t.Fatalf("real VM live metrics not stored: %+v", got)
 	}

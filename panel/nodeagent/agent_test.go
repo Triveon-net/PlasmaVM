@@ -41,6 +41,14 @@ func TestParseNvidiaSmi(t *testing.T) {
 	}
 }
 
+func TestParseComputeApps(t *testing.T) {
+	raw := []byte("1234, 256\n5678, [N/A]\n9999, 1024\n")
+	got := ParseComputeApps(raw)
+	if got[1234] != 256 || got[9999] != 1024 || len(got) != 2 {
+		t.Fatalf("ParseComputeApps = %v", got)
+	}
+}
+
 func TestClientHeartbeatUnwrapsDataEnvelope(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/nodes/node-1/heartbeat" {

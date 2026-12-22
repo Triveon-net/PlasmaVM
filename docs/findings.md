@@ -156,4 +156,16 @@ Two host runners use it:
   executes the guest. Guest RAM stays pinned host RAM (zero-copy) and disk I/O counters
   come from the virtio-blk path.
 - The live panel WebSocket streams the raw PL011 console (bidirectional, `stdin` →
-  `uart_inject`) and per-VM metrics (host CPU%, RSS, disk read/write B/s, MIPS, steps, PC).
+  `uart_inject`) and per-VM metrics (GPU kernel-busy %, GPU memory used, RAM RSS, disk
+  read/write B/s, MIPS, steps, PC; host CPU is shown only as a secondary value). Assigned
+  resources (GPU core quota = vCPUs/GPU cores, RAM, VRAM) are shown as used/assigned meters.
+- `nvidia-smi utilization.gpu` reports the fraction of time any CUDA kernel is active, not
+  the fraction of CUDA cores in use. With one active interpreter thread the card can show
+  ~97–100 % while only one CUDA thread (one warp lane) is actually executing guest code.
+  The panel therefore labels this as VM GPU kernel activity and shows the core quota separately.
+- Boot args include `earlycon=pl011,0x09000000`; the guest kernel starts printing after
+  ~60–90M guest steps (about 4–5 s on the CPU reference, ~1.5–2.5 min on the RTX 2060 GPU runner).
+- The DTB memory `reg` property is now written as a true 64-bit size. Truncating the low
+  word to 32 bits made 4096 MiB RAM report size 0 in the DTB and panicked the guest in
+  `early_pgtable_alloc` (`Failed to allocate page table page`); 4096 MiB guests now pass
+  `paging_init` and print kernel messages on both CPU reference and GPU runner.

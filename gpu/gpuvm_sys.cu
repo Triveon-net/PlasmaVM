@@ -152,6 +152,7 @@ int main(int argc, char** argv) {
   auto wallStart = std::chrono::steady_clock::now();
   auto lastTelemetry = wallStart;
   uint64_t lastTelemetrySteps = 0;
+  double lastTelemetryKernelMs = 0.0;
   cudaEvent_t evStart, evStop;
   CUDA_CHECK(cudaEventCreate(&evStart));
   CUDA_CHECK(cudaEventCreate(&evStop));
@@ -207,15 +208,21 @@ int main(int argc, char** argv) {
     if (nowWall - lastTelemetry >= std::chrono::seconds(1)) {
       double dt = std::chrono::duration<double>(nowWall - lastTelemetry).count();
       double mips = dt > 0 ? ((double)(totalSteps - lastTelemetrySteps) / dt) / 1e6 : 0.0;
+      // Fraction of wall time this VM's CUDA kernels were actually executing on
+      // the GPU (not "all GPU cores busy"; one vCPU = one CUDA thread).
+      double gpuBusy = dt > 0 ? ((kernelMs - lastTelemetryKernelMs) / (dt * 1000.0)) * 100.0 : 0.0;
+      if (gpuBusy < 0.0) gpuBusy = 0.0;
+      if (gpuBusy > 100.0) gpuBusy = 100.0;
       fprintf(stderr,
               "gpuvm-sys: telemetry steps=%llu mips=%.2f pc=0x%llx el=%u exc=%llu undef=%llu uart=%zu "
-              "disk_read=%llu disk_write=%llu\n",
+              "disk_read=%llu disk_write=%llu gpu_busy=%.1f\n",
               (unsigned long long)totalSteps, mips, (unsigned long long)vm.s.pc, vm.s.el,
               (unsigned long long)vm.s.exc_count, (unsigned long long)vm.s.undef_count,
               vm.m.uart.log.size(), (unsigned long long)vm.m.disk_read_bytes,
-              (unsigned long long)vm.m.disk_write_bytes);
+              (unsigned long long)vm.m.disk_write_bytes, gpuBusy);
       lastTelemetry = nowWall;
       lastTelemetrySteps = totalSteps;
+      lastTelemetryKernelMs = kernelMs;
     }
 
     if (vm.s.trap == gpuvm::TRAP_NONE) {

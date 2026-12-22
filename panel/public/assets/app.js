@@ -805,8 +805,13 @@ function renderVM() {
     ? term.vt.renderHTML()
     : esc((vm.console || []).join(''));
   const liveCpu = Math.round(Number(live.cpu_percent) || 0);
+  const liveGpu = Math.round(Number(live.gpu_percent) || 0);
+  const liveGpuMem = Number(live.gpu_mem_mb) || 0;
   const liveRam = Number(live.ram_used_mb) || 0;
   const liveMips = Number(live.throughput_mips) || 0;
+  const liveRamPct = pctOf(liveRam, vm.memory_mb);
+  const liveVramPct = pctOf(liveGpuMem, vm.vram_mb);
+  const coreQuotaPct = gpu ? pctOf(vm.vcpus, gpu.cores) : 0;
 
   const gpuSection = gpu && node ? gpuCard(node, gpu) : '<div class="empty-state">Zugewiesene GPU nicht gefunden.</div>';
   const eventsHtml = vmEvents.length ? `<div class="event-list">${vmEvents.map(eventRow).join('')}</div>` : '<div class="empty-state">Noch keine Events für diese VM.</div>';
@@ -869,31 +874,37 @@ function renderVM() {
           </div>
           <div class="card-body">
             <div class="metric-strip">
-              <div class="metric-mini"><div class="k">Host-CPU</div><div class="v" id="vm-m-cpu">${liveCpu}%</div></div>
-              <div class="metric-mini"><div class="k">RAM (Host)</div><div class="v" id="vm-m-ram">${fmtMB(liveRam)} / ${fmtMB(vm.memory_mb)}</div></div>
+              <div class="metric-mini"><div class="k">GPU-Auslastung (VM)</div><div class="v" id="vm-m-gpu">${liveGpu}%</div></div>
+              <div class="metric-mini"><div class="k">GPU-Cores (Kontingent)</div><div class="v" id="vm-m-cores">${vm.vcpus} / ${gpu ? fmtInt(gpu.cores) : '?'}</div></div>
+              <div class="metric-mini"><div class="k">RAM (VM)</div><div class="v" id="vm-m-ram">${fmtMB(liveRam)} / ${fmtMB(vm.memory_mb)}</div></div>
+              <div class="metric-mini"><div class="k">VRAM (VM)</div><div class="v" id="vm-m-vram">${fmtMB(liveGpuMem)} / ${fmtMB(vm.vram_mb)}</div></div>
               <div class="metric-mini"><div class="k">Disk lesen</div><div class="v" id="vm-m-disk-r">${fmtRate(live.disk_read_bps)}</div></div>
               <div class="metric-mini"><div class="k">Disk schreiben</div><div class="v" id="vm-m-disk-w">${fmtRate(live.disk_write_bps)}</div></div>
               <div class="metric-mini"><div class="k">Throughput</div><div class="v" id="vm-m-mips">${liveMips.toFixed(2)} MIPS</div></div>
-              <div class="metric-mini"><div class="k">Guest-PC</div><div class="v" id="vm-m-pc">${esc(live.pc || '–')}</div></div>
-              <div class="metric-mini"><div class="k">GPU-Util</div><div class="v" id="vm-m-gpuutil">${gpu ? Math.round(gpu.utilization_percent || 0) : 0}%</div></div>
-              <div class="metric-mini"><div class="k">GPU-Temp</div><div class="v">${gpu ? Math.round(gpu.temp_c || 0) : 0}°C</div></div>
+              <div class="metric-mini"><div class="k">Guest-PC</div><div class="v mono-s" id="vm-m-pc" title="${esc(live.pc || '')}">${esc(live.pc || '–')}</div></div>
+              <div class="metric-mini"><div class="k">Host-CPU</div><div class="v" id="vm-m-cpu">${liveCpu}%</div></div>
             </div>
             <div class="chart-wrap" style="margin-top:12px"><canvas id="vm-live-chart" class="chart-canvas" style="height:120px"></canvas></div>
             <div class="chart-legend">
-              <span class="key"><span class="swatch"></span>Host-CPU <b class="mono" id="vm-legend-cpu">${liveCpu}%</b></span>
-              <span class="key"><span class="swatch green"></span>RAM <b class="mono" id="vm-legend-ram">${Math.round(pctOf(liveRam, vm.memory_mb))}%</b></span>
+              <span class="key"><span class="swatch"></span>GPU (VM) <b class="mono" id="vm-legend-gpu">${liveGpu}%</b></span>
+              <span class="key"><span class="swatch green"></span>RAM <b class="mono" id="vm-legend-ram">${Math.round(liveRamPct)}%</b></span>
               <span class="key"><span class="swatch orange"></span>Disk <b class="mono" id="vm-legend-disk">${fmtRate((Number(live.disk_read_bps) || 0) + (Number(live.disk_write_bps) || 0))}</b></span>
             </div>
-            ${gpu ? `<div style="margin-top:14px">
+            <div style="margin-top:14px">
               <div class="meter-row">
-                <div class="meter-label"><span>GPU-Cores (allokiert)</span><b>${fmtInt(gpu.cores_used)} / ${fmtInt(gpu.cores)}</b></div>
-                ${meterHtml(corePct, 'accent')}
+                <div class="meter-label"><span>GPU-Cores-Kontingent der VM${live.backend === 'gpu' ? ' · 1 aktiver CUDA-Thread' : ''}</span><b>${vm.vcpus} / ${gpu ? fmtInt(gpu.cores) : '?'} (${coreQuotaPct.toFixed(1)}%)</b></div>
+                ${meterHtml(coreQuotaPct, 'accent')}
               </div>
               <div class="meter-row">
-                <div class="meter-label"><span>GPU-VRAM</span><b>${fmtMB(gpu.vram_used_mb)} / ${fmtMB(gpu.vram_total_mb)}</b></div>
-                ${meterHtml(vramPct)}
+                <div class="meter-label"><span>RAM (Host-RSS / zugewiesen)</span><b id="vm-meter-ram-label">${fmtMB(liveRam)} / ${fmtMB(vm.memory_mb)}</b></div>
+                <div id="vm-meter-ram">${meterHtml(liveRamPct)}</div>
               </div>
-            </div>` : ''}
+              <div class="meter-row">
+                <div class="meter-label"><span>VRAM (VM-Prozess / zugewiesen)</span><b id="vm-meter-vram-label">${fmtMB(liveGpuMem)} / ${fmtMB(vm.vram_mb)}</b></div>
+                <div id="vm-meter-vram">${meterHtml(liveVramPct)}</div>
+              </div>
+            </div>
+            <div class="field-help" style="margin-top:10px">GPU-Auslastung (VM) = Anteil der Zeit, in der die CUDA-Kernel dieser VM auf der GPU laufen. <span class="mono">nvidia-smi utilization</span> zählt Kernel-Aktivität, nicht die Anzahl belegter CUDA-Cores. v1 führt 1 vCPU als 1 CUDA-Thread aus; das vCPU-Kontingent begrenzt die maximal zuweisbaren GPU-Cores.</div>
           </div>
         </div>
         <div class="card">
@@ -1331,14 +1342,20 @@ class VT {
 }
 
 function liveVMMetrics(vm) {
+  const gpu = findGpu(vm.node_id, vm.gpu_id);
   const base = {
     id: vm.id,
     status: vm.status,
     vcpus: vm.vcpus,
+    gpu_cores: gpu ? gpu.cores : 0,
     memory_mb: vm.memory_mb,
+    vram_mb: vm.vram_mb,
     disk_gb: vm.disk_gb,
+    vram_mb: vm.vram_mb,
     throughput_mips: Number(vm.throughput_mips) || 0,
     cpu_percent: Number(vm.cpu_percent) || 0,
+    gpu_percent: Number(vm.gpu_percent) || 0,
+    gpu_mem_mb: Number(vm.gpu_mem_mb) || 0,
     ram_used_mb: Number(vm.ram_used_mb) || 0,
     disk_read_bytes: Number(vm.disk_read_bytes) || 0,
     disk_write_bytes: Number(vm.disk_write_bytes) || 0,
@@ -1368,7 +1385,7 @@ function ensureTerm(vmId) {
     primed: false,
     consoleDirty: false,
     metrics: null,
-    hist: { cpu: [], ram: [], diskR: [], diskW: [] },
+    hist: { gpu: [], cpu: [], ram: [], diskR: [], diskW: [] },
     retry: null,
     closed: false,
   };
@@ -1463,14 +1480,16 @@ function pushVMTermHistory(term, vm) {
   const h = term.hist;
   const mem = Math.max(1, Number(vm.memory_mb) || 1);
   const ramPct = Math.min(100, Math.max(0, ((Number(vm.ram_used_mb) || 0) / mem) * 100));
+  const gpu = Math.min(100, Math.max(0, Number(vm.gpu_percent) || 0));
   const cpu = Math.min(100, Math.max(0, Number(vm.cpu_percent) || 0));
   const dr = Math.max(0, Number(vm.disk_read_bps) || 0) / 1048576;
   const dw = Math.max(0, Number(vm.disk_write_bps) || 0) / 1048576;
+  h.gpu.push(gpu);
   h.cpu.push(cpu);
   h.ram.push(ramPct);
   h.diskR.push(dr);
   h.diskW.push(dw);
-  for (const key of ['cpu', 'ram', 'diskR', 'diskW']) {
+  for (const key of ['gpu', 'cpu', 'ram', 'diskR', 'diskW']) {
     if (h[key].length > 120) h[key].shift();
   }
 }
@@ -1497,19 +1516,32 @@ function updateTermView(term) {
   const ram = Number(vm.ram_used_mb) || 0;
   const ramPct = Math.min(100, Math.max(0, (ram / mem) * 100));
   const cpu = Math.min(100, Math.max(0, Number(vm.cpu_percent) || 0));
+  const gpuPct = Math.min(100, Math.max(0, Number(vm.gpu_percent) || 0));
+  const gpuMem = Number(vm.gpu_mem_mb) || 0;
+  const vramTotal = Math.max(1, Number(vm.vram_mb) || 1);
+  const vramPct = Math.min(100, Math.max(0, (gpuMem / vramTotal) * 100));
   const setText = (id, text) => {
     const el = document.getElementById(id);
-    if (el) el.textContent = text;
+    if (el) { el.textContent = text; el.title = text; }
   };
+  setText('vm-m-gpu', `${Math.round(gpuPct)}%`);
+  setText('vm-m-cores', `${vm.vcpus} / ${vm.gpu_cores || '?'}`);
   setText('vm-m-cpu', `${Math.round(cpu)}%`);
   setText('vm-m-ram', `${fmtMB(ram)} / ${fmtMB(vm.memory_mb)}`);
+  setText('vm-m-vram', `${fmtMB(gpuMem)} / ${fmtMB(vm.vram_mb)}`);
   setText('vm-m-disk-r', fmtRate(vm.disk_read_bps));
   setText('vm-m-disk-w', fmtRate(vm.disk_write_bps));
   setText('vm-m-mips', `${(Number(vm.throughput_mips) || 0).toFixed(2)} MIPS`);
   setText('vm-m-pc', vm.pc || '–');
-  setText('vm-legend-cpu', `${Math.round(cpu)}%`);
+  setText('vm-legend-gpu', `${Math.round(gpuPct)}%`);
   setText('vm-legend-ram', `${Math.round(ramPct)}%`);
   setText('vm-legend-disk', fmtRate((Number(vm.disk_read_bps) || 0) + (Number(vm.disk_write_bps) || 0)));
+  const ramMeter = document.getElementById('vm-meter-ram');
+  if (ramMeter) ramMeter.innerHTML = meterHtml(ramPct);
+  const vramMeter = document.getElementById('vm-meter-vram');
+  if (vramMeter) vramMeter.innerHTML = meterHtml(vramPct);
+  setText('vm-meter-ram-label', `${fmtMB(ram)} / ${fmtMB(vm.memory_mb)}`);
+  setText('vm-meter-vram-label', `${fmtMB(gpuMem)} / ${fmtMB(vm.vram_mb)}`);
   if (vm.steps) setText('vm-tile-steps', fmtInt(vm.steps));
   const srcEl = document.getElementById('vm-live-source');
   if (srcEl) {
@@ -1535,7 +1567,7 @@ function drawVMLiveChart() {
   const canvas = document.getElementById('vm-live-chart');
   if (!canvas) return;
   const term = S.term;
-  const h = term ? term.hist : { cpu: [], ram: [], diskR: [], diskW: [] };
+  const h = term ? term.hist : { gpu: [], cpu: [], ram: [], diskR: [], diskW: [] };
   const rect = canvas.getBoundingClientRect();
   const w = Math.max(220, Math.floor(rect.width || 320));
   const height = 120;
@@ -1560,7 +1592,7 @@ function drawVMLiveChart() {
 
   const diskMax = Math.max(0.1, ...h.diskR, ...h.diskW);
   const series = [
-    { data: h.cpu, color: '#4c9aff', max: 100 },
+    { data: h.gpu, color: '#4c9aff', max: 100 },
     { data: h.ram, color: '#3fb950', max: 100 },
     { data: h.diskR, color: '#ff7a1a', max: diskMax },
     { data: h.diskW, color: '#a371f7', max: diskMax },

@@ -120,22 +120,29 @@ OUT=/tmp/gv-initrd.cpio.gz ./scripts/build_guest_initrd.sh
 # Booten auf der GPU (CUDA-Thread, zero-copy Host-RAM, 512 MiB RAM, slirp-Netz):
 ./gpu/gpuvm-sys --kernel /tmp/vmlinuz.raw --initrd /tmp/gv-initrd.cpio.gz \
   --disk /tmp/gpuvm-root.ext4 \
-  --bootargs "console=ttyAMA0,115200 loglevel=4 root=/dev/vda rw rootwait panic=-1" \
+  --bootargs "console=ttyAMA0,115200 earlycon=pl011,0x09000000 loglevel=7 root=/dev/vda rw rootwait panic=-1" \
   --ram-mb 512 --net --hostfwd tcp:2222:10.0.2.15:22 --rng
 
 # Nur zur schnellen Fehlersuche (CPU-Referenz, explizit):
-./hv/hv --kernel /tmp/vmlinuz.raw --initrd /tmp/gv-initrd.cpio.gz \
+./hv/hv --kernel /tmp/vmlinuz.raw --initrd /tmp/gv-initrd3.cpio.gz \
   --disk /tmp/gpuvm-root.ext4 \
-  --bootargs "console=ttyAMA0,115200 loglevel=4 root=/dev/vda rw rootwait panic=-1" \
+  --bootargs "console=ttyAMA0,115200 earlycon=pl011,0x09000000 loglevel=7 root=/dev/vda rw rootwait panic=-1" \
   --ram-mb 512 --net --hostfwd tcp:2222:10.0.2.15:22 --rng
 
 ssh -i /tmp/gpuvm_sshkey -p 2222 root@127.0.0.1
 ```
 
-Hinweis: Der GPU-System-Runner ist mit ~0,7 MIPS rund 15–20× langsamer als die CPU-Referenz
+Hinweis: Der GPU-System-Runner ist mit ~0,6–0,8 MIPS rund 15–20× langsamer als die CPU-Referenz
 (ein CUDA-Thread = eine Warp-Lane); ein vollständiger Ubuntu-Boot dauert dort entsprechend
-lange. Der GPU-Prozess ist währenddessen in `nvidia-smi` sichtbar und der Host-Prozess selbst
+lange. Mit `earlycon=pl011,0x09000000` erscheinen die ersten Kernel-Zeilen nach ca. 60–90 Mio.
+Guest-Schritten (~1,5–2,5 min auf der GPU), danach zeigt die Konsole laufend Boot-Fortschritt.
+Der GPU-Prozess ist währenddessen in `nvidia-smi` sichtbar und der Host-Prozess selbst
 verbraucht nur wenig CPU (Slice-Orchestrierung, Devices/slirp).
+
+Das Beispiel-Image `/tmp/gpuvm-root.ext4` ist ein **Ubuntu 22.04.5 LTS arm64** Cloud-Rootfs
+(ext4, Hostname `gpuvm`, Root-Passwort `gpuvm`, SSH-Key `/tmp/gpuvm_sshkey`), gebaut mit
+`scripts/build_ubuntu_rootfs.sh`; Kernel `/tmp/vmlinuz.raw` ist `5.15.0-208-generic` arm64,
+Initramfs `/tmp/gv-initrd3.cpio.gz`.
 
 Optionen: `--max-steps 0` (unbegrenzt), `--no-uart` (kein Live-UART auf stdout),
 `--uart-log FILE`, `--hostfwd tcp|udp:hostport:guestip:guestport`, `--rng`.
@@ -171,7 +178,7 @@ make gpu-sys   # baut gpu/gpuvm-sys (CUDA, Default-Backend)
 GPUVM_KERNEL=/path/to/Image \
 GPUVM_INITRD=/path/to/initrd.cpio.gz \
 GPUVM_IMAGES_DIR=/var/lib/gpuvm/images \
-GPUVM_BOOTARGS="console=ttyAMA0,115200 loglevel=4 root=/dev/vda rw rootwait panic=-1" \
+GPUVM_BOOTARGS="console=ttyAMA0,115200 earlycon=pl011,0x09000000 loglevel=7 root=/dev/vda rw rootwait panic=-1" \
 COORDINATOR_URL=http://<coordinator>:3000 \
 CLUSTER_TOKEN=$CLUSTER_TOKEN \
 NODE_ID=node-4 NODE_NAME=gpu-node-04 \
@@ -216,10 +223,19 @@ hinzufügen (nur bei `PANEL_DEMO_MODE=true`).
     VT100/ANSI-Auswertung, Copy/Paste und Reconnect. Ein pixelbasiertes noVNC würde zusätzlich
     einen Grafik-Stack (`virtio-gpu` + Framebuffer + VNC-Server) im Hypervisor benötigen und
     ist nicht Teil dieses Stands.
-  - Live pro WebSocket (250 ms Push): vCPU-/Host-CPU-Last des VM-Prozesses, RAM-Auslastung
-    (Host-RSS vs. zugewiesenes Guest-RAM), Disk-I/O (virtio-blk Lesen/Schreiben in Bytes/s),
-    Throughput (MIPS), Steps und PC, inkl. Live-Chart. Die Daten kommen direkt aus der
-    Node-Agent-API; fällt sie aus, wird auf die Heartbeat-Daten des Coordinators zurückgefallen.
+  - Live pro WebSocket (250 ms Push): **GPU-Auslastung der VM** (Anteil der Zeit, in der die
+    CUDA-Kernel der VM laufen; aus `gpuvm-sys`-Telemetrie), **GPU-Speicher des VM-Prozesses**
+    (aus `nvidia-smi --query-compute-apps`), RAM (Host-RSS vs. zugewiesenes Guest-RAM),
+    Disk-I/O (virtio-blk Lesen/Schreiben in Bytes/s), Throughput (MIPS), Steps und PC, inkl.
+    Live-Chart. Dazu werden die zugewiesenen Ressourcen als Meter angezeigt: GPU-Cores-Kontingent
+    (vCPUs / GPU-Cores), RAM und VRAM jeweils genutzt/zugewiesen. Host-CPU des Prozesses steht
+    nur als sekundärer Wert daneben. Die Daten kommen direkt aus der Node-Agent-API; fällt sie
+    aus, wird auf die Heartbeat-Daten des Coordinators zurückgegriffen.
+  - Wichtig zur Einordnung: `nvidia-smi utilization.gpu` zählt, wie lange *irgendein* Kernel
+    aktiv ist, nicht wie viele CUDA-Cores belegt sind. Eine VM mit einem aktiven CUDA-Thread
+    kann daher 97–100 % „GPU-Util“ zeigen, obwohl effektiv nur 1 CUDA-Thread (1 Lane) rechnet.
+    Die v1 führt genau 1 vCPU als 1 CUDA-Thread aus; das vCPU-Feld ist das Kontingent an
+    zuweisbaren GPU-Cores (max. = Cores der GPU, nie über mehrere GPUs).
 - **Cluster-Ansicht:** Node-Liste, Registrierungs-API (curl-Beispiel), Placement-Invarianten.
 - **Events & Tasks:** Filterbare Historie aller Aktionen/Scheduler-Entscheidungen.
 - **Auth:** signiertes Session-Cookie (HMAC-SHA256, HttpOnly, SameSite=Lax), Rollen

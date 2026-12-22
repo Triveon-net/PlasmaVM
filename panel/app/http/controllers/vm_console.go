@@ -29,10 +29,13 @@ type vmStreamVM struct {
 	ID             string  `json:"id"`
 	Status         string  `json:"status"`
 	VCPUs          int     `json:"vcpus"`
+	GPUCores       int     `json:"gpu_cores"`
 	MemoryMB       int     `json:"memory_mb"`
 	DiskGB         int     `json:"disk_gb"`
 	ThroughputMips float64 `json:"throughput_mips"`
 	CPUPercent     float64 `json:"cpu_percent"`
+	GPUPercent     float64 `json:"gpu_percent"`
+	GPUMemMB       int     `json:"gpu_mem_mb"`
 	RAMUsedMB      int     `json:"ram_used_mb"`
 	DiskReadBytes  uint64  `json:"disk_read_bytes"`
 	DiskWriteBytes uint64  `json:"disk_write_bytes"`
@@ -150,16 +153,25 @@ func (c *APIController) buildVMStreamMessage(vmID string, state *vmStreamState, 
 		return vmStreamMessage{}, fmt.Errorf("VM %q not found", vmID)
 	}
 	now := time.Now().UTC()
+	gpuCores := 0
+	for _, g := range node.GPUs {
+		if g.ID == vm.GPUID {
+			gpuCores = g.Cores
+			break
+		}
+	}
 	if node.Address != "" && time.Now().After(state.nodeDownUntil) {
 		snap, err := fetchNodeSnapshot(client, node.Address, token, vmID, state.offset)
 		if err == nil {
 			state.offset = snap.NextOffset
 			state.first = false
+			out := vmStreamFromHeartbeat(&vm, snap.VM)
+			out.GPUCores = gpuCores
 			return vmStreamMessage{
 				Type:         "vm",
 				Time:         now,
 				Source:       "node",
-				VM:           vmStreamFromHeartbeat(&vm, snap.VM),
+				VM:           out,
 				Console:      snap.Console,
 				ConsoleReset: snap.Reset,
 			}, nil
@@ -181,11 +193,13 @@ func (c *APIController) buildVMStreamMessage(vmID string, state *vmStreamState, 
 	}
 	state.lastStoreConsole = current
 	state.first = false
+	out := vmStreamFromModel(vm)
+	out.GPUCores = gpuCores
 	return vmStreamMessage{
 		Type:         "vm",
 		Time:         now,
 		Source:       "store",
-		VM:           vmStreamFromModel(vm),
+		VM:           out,
 		Console:      delta,
 		ConsoleReset: reset,
 	}, nil
@@ -200,6 +214,8 @@ func vmStreamFromModel(vm model.VM) vmStreamVM {
 		DiskGB:         vm.DiskGB,
 		ThroughputMips: vm.ThroughputMips,
 		CPUPercent:     vm.CPUPercent,
+		GPUPercent:     vm.GPUPercent,
+		GPUMemMB:       vm.GPUMemMB,
 		RAMUsedMB:      vm.RAMUsedMB,
 		DiskReadBytes:  vm.DiskReadBytes,
 		DiskWriteBytes: vm.DiskWriteBytes,
@@ -219,6 +235,8 @@ func vmStreamFromHeartbeat(vm *model.VM, hb model.HeartbeatVM) vmStreamVM {
 	}
 	out.ThroughputMips = hb.Mips
 	out.CPUPercent = hb.CPUPercent
+	out.GPUPercent = hb.GPUPercent
+	out.GPUMemMB = hb.GPUMemMB
 	out.RAMUsedMB = hb.RAMUsedMB
 	out.DiskReadBytes = hb.DiskReadBytes
 	out.DiskWriteBytes = hb.DiskWriteBytes
@@ -232,6 +250,8 @@ func vmStreamFromHeartbeat(vm *model.VM, hb model.HeartbeatVM) vmStreamVM {
 	out.Error = hb.Error
 	if out.Status == model.VMStatusStopped || out.Status == model.VMStatusError {
 		out.CPUPercent = 0
+		out.GPUPercent = 0
+		out.GPUMemMB = 0
 		out.RAMUsedMB = 0
 		out.DiskReadBps = 0
 		out.DiskWriteBps = 0

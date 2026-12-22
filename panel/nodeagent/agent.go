@@ -34,6 +34,49 @@ type DetectedGPU struct {
 	PowerW            float64
 }
 
+// DetectComputeApps returns pid -> used GPU memory (MiB) for compute apps.
+func DetectComputeApps(ctx context.Context) (map[int]int, error) {
+	cmd := exec.CommandContext(ctx, "nvidia-smi",
+		"--query-compute-apps=pid,used_memory",
+		"--format=csv,noheader,nounits",
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("run nvidia-smi compute-apps: %w", err)
+	}
+	return ParseComputeApps(out), nil
+}
+
+// ParseComputeApps parses `nvidia-smi --query-compute-apps=pid,used_memory`.
+func ParseComputeApps(raw []byte) map[int]int {
+	out := map[int]int{}
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		record, err := csv.NewReader(strings.NewReader(line)).Read()
+		if err != nil || len(record) < 2 {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(record[0]))
+		if err != nil || pid <= 0 {
+			continue
+		}
+		memRaw := strings.TrimSpace(record[1])
+		if memRaw == "" || strings.HasPrefix(memRaw, "[") {
+			continue
+		}
+		mem, err := parseNumber(memRaw)
+		if err != nil {
+			continue
+		}
+		out[pid] = int(mem)
+	}
+	return out
+}
+
 // DetectGPUs queries nvidia-smi for the GPUs installed in this host.
 func DetectGPUs(ctx context.Context) ([]DetectedGPU, error) {
 	cmd := exec.CommandContext(ctx, "nvidia-smi",

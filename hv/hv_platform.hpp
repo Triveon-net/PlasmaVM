@@ -80,10 +80,13 @@ inline std::vector<uint8_t> build_dtb(Machine& m, uint64_t ram_size, uint64_t dt
   f.end_node();
   f.end_node();
 
-  f.begin_node("memory@40000000");
-  f.prop_string("device_type", "memory");
-  f.prop_u32s("reg", {0u, (uint32_t)GPUVM_RAM_BASE, 0u, (uint32_t)ram_size});
-  f.end_node();
+  	f.begin_node("memory@40000000");
+  	f.prop_string("device_type", "memory");
+  	// reg is 64-bit: high/low address word + high/low size word. Truncating the
+  	// size to 32 bits breaks RAM sizes like 4096 MiB (0x100000000 -> 0).
+  	f.prop_u32s("reg", {0u, (uint32_t)GPUVM_RAM_BASE,
+  	                    (uint32_t)(ram_size >> 32), (uint32_t)ram_size});
+  	f.end_node();
 
   f.begin_node("timer");
   f.prop_strings("compatible", {"arm,armv8-timer"});
