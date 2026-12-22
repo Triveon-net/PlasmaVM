@@ -1,5 +1,6 @@
 // Implementation of the shared host-side VM platform (see hv_platform.hpp).
 #include "hv_platform.hpp"
+#include <csignal>
 #include <ctime>
 #ifdef GPUVM_HAVE_SLIRP
 #include "net_slirp.hpp"
@@ -8,6 +9,9 @@
 namespace gpuvm {
 
 int HvVm::init() {
+  // libslirp writes to host sockets with send(); a closed peer must not kill
+  // the hypervisor via SIGPIPE.
+  signal(SIGPIPE, SIG_IGN);
   if (!hv_read_file(opt.kernelPath, kernel)) {
     fprintf(stderr, "hv: cannot read kernel %s\n", opt.kernelPath.c_str());
     return 2;

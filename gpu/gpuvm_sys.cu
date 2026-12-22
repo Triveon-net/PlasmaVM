@@ -217,6 +217,12 @@ int main(int argc, char** argv) {
   cudaFree(deviceSteps);
   cudaFree(deviceState);
   cudaFreeHost(hostRam);
+  if (vm.m.reset_requested) {
+    fprintf(stderr, "gpuvm-sys: reboot requested (PSCI SYSTEM_RESET), restarting VM\n");
+    fflush(stderr);
+    execv("/proc/self/exe", argv);
+    return 0;
+  }
   if (totalSteps >= opt.maxSteps && !vm.m.power_off) return 124;
   return vm.m.exit_code;
 }

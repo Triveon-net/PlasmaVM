@@ -53,15 +53,94 @@ CUDA setup/teardown); the syscall loop relaunches the kernel per trapped SVC.
   Turing in this test). A memory-heavy workload is needed to quantify PCIe effects;
   page-granular VRAM caching remains the planned design for real workloads.
 
-## Not yet implemented (next phases)
+## System mode (Phases 2–5): full Ubuntu boot
 
-- Phase 2 (remaining): full A64 coverage (NEON/vector, FP int conversions, rounding modes,
-  FPCR/FPSR, LSE atomics, system registers), decoded-block cache, page-granular VRAM
-  cache, RISU/fuzz coverage. Current scalar FP subset assumes default rounding mode;
-  NaN/denormal edge cases are not fully validated yet.
-- Phase 3: exceptions (EL0/EL1), MMU/software TLB, GIC, generic timer, PL011, PSCI.
-- Phase 4/5: virtio-blk/net/rng, DTB, Linux/Ubuntu rootfs boot, networking, hardening.
-- Persistent CUDA kernel + host-mapped control block / doorbell (current runner
-  launches a kernel per trap/syscall round).
-- Wiring the node agent/control plane to the real hypervisor runtime (VM lifecycle
-  endpoints currently return `501 runtime_not_connected` outside demo mode by design).
+After the user-mode ISA tests, the same `shared/a64_isa.hpp` interpreter was extended
+with system features and wrapped in a shared `HvVm` platform (`hv/hv_platform.*`),
+`hv/machine.hpp` (GICv2, arch timer, PL011, PSCI, virtio-mmio blk/rng/net),
+`hv/dtb.hpp` (generated DTB) and `hv/net_slirp.hpp` (libslirp user-mode networking).
+Two host runners use it:
+
+- `hv/hv`: CPU reference runner with full system mode, serial console, slirp
+  networking, hostfwd ports, virtio-rng and an interactive PL011 RX path (stdin).
+- `gpuvm-sys` (`gpu/gpuvm_sys.cu`): CUDA system-mode runner where the AArch64 vCPU
+  runs inside a CUDA kernel on the GPU; guest RAM is host RAM mapped zero-copy
+  (pinned mapped memory), and MMIO/WFI/PSCI/timer/slirp traps are serviced by the
+  host between GPU instruction slices (`--gpu-slice`).
+
+### Verified guest path (CPU reference runner)
+
+- Ubuntu 22.04.5 arm64 cloud rootfs on virtio-blk (ext4), Linux 5.15.0-208 kernel.
+- systemd boots to `multi-user.target`; `systemd-resolved`, `systemd-networkd`,
+  `systemd-timesyncd`, `sshd`, D-Bus and logind start successfully.
+- virtio-net via libslirp: DHCP lease `10.0.2.15/24`, gateway `10.0.2.2`,
+  DNS `10.0.2.3`; DNS resolution, TCP, HTTP and SSH host forwarding work.
+- Wall clock is injected by the hypervisor through `gpuvm.wallclock=<epoch>` in
+  bootargs and applied by the initramfs (no RTC device needed).
+- Shutdown/reboot go through PSCI SYSTEM_OFF/SYSTEM_RESET.
+
+### Bugs found by booting a real distro (all fixed and regression-tested)
+
+- Scalars/NEON: 3-same pairwise ops clobbering inputs when `rd == rn` (glibc
+  `strlen`), GIC distributor config register array overflow (killed PL011 output),
+  scalar FMOV immediates, `FCCMP/FCCMPE`, narrowing `XTN/SQXTN/UQXTN/SQXTUN`,
+  scalar DUP element, `FMOV v.d[1], x`, scalar `FABD/FMULX/FRECPS/FRSQRTS`,
+  scalar shift-by-immediate (`USHR/SSHR/SHL/SLI/SRI`), scalar copy/shift aliases,
+  narrowing shifts (`SHRN/RSHRN/SQSHRN/UQSHRN/SQSHRUN`) and widening/three-different
+  ops (`SADDW/SADDL/SMULL/ADDHN` etc., hit when apt/gpgv runs).
+- Host robustness: libslirp's `send()` raised SIGPIPE when an SSH/forwarded client
+  disconnected, killing the hypervisor; SIGPIPE is now ignored in `HvVm::init`.
+  Guest PSCI SYSTEM_RESET re-executes the runner (real reboot) instead of exiting.
+- systemd timing: udev coldplug is a multi-minute bottleneck under emulation and
+  delayed `networkd`/SSH; the guest rootfs skips coldplug and pokes net uevents,
+  raises start/device timeouts, masks snapd/apparmor/esm/apt-daily/update-notifier
+  and generates an ed25519 SSH host key on first boot.
+- virtio-net: the RX ring was being walked on guest notify (consuming buffers
+  before `net_receive`), host poll events used slirp bit values directly instead of
+  translating to `POLLIN/POLLOUT`, and the 12-byte mergeable RX header lacked
+  `num_buffers=1`.
+- DT/PL011: serial worked only at the right alias/probe order; device node and
+  interactive RX/IRQ path were fixed. GIC IRQ 33 (SPI 1) is used for PL011.
+- initramfs: virtio-net needs `failover.ko` + `net_failover.ko` before
+  `virtio_net.ko`; SSH host keys must be generated because the cloud rootfs relies
+  on cloud-init for them.
+
+### Performance in system mode
+
+- CPU reference runner: **~11–14 guest MIPS** while booting Ubuntu (interpreter
+  dominates; PSCI/MMIO/timer/slirp exits are serviced on the host).
+- Measured Ubuntu boot (512 MB RAM, loglevel=4): systemd reports
+  `Startup finished in 36.182s (kernel) + 6min 57.774s (userspace) = 7min 33.957s`
+  (~8–11 minutes depending on background load), ~7–8 billion guest instructions.
+  `systemctl is-system-running` = `running`; `systemctl --failed` empty.
+  Verified from inside the guest: `date`/wallclock, DHCP `10.0.2.15/24`, default route
+  via `10.0.2.2`, DNS via `127.0.0.53`/slirp, `getent hosts example.com`, HTTP to
+  host `10.0.2.2:8080` and to the internet, `python3`, SSH login via hostfwd 2222.
+  `gcc` is not preinstalled in the cloud rootfs; `apt-get update` downloads the
+  Ubuntu ports lists over slirp, but GPG/lz4 verification of tens of MB is very
+  slow under emulation (tens of minutes), so it is a bandwidth/emulation limit,
+  not a missing network feature.
+- GPU system runner (`gpuvm-sys`) with zero-copy host RAM measured **~0.72 guest
+  MIPS** (`20,000,000` instructions in `27.9 s` kernel / `28.5 s` wall, slice 8192).
+  It executes the same vCPU interpreter; each host trap/MMIO/slice end requires a
+  host roundtrip, so full Ubuntu boot on the RTX 2060 is not practical yet (and is
+  reported only as a measured feasibility result, never simulated). The system-mode
+  ISA path is identical to the CPU-tested path; the 12 ISA differential tests run
+  on both GPU cache modes and the CPU reference.
+
+## Not yet implemented / limitations
+
+- Not every AArch64 instruction is covered (no SVE/ARMv9, no AArch32, partial
+  FP16, some scalar integer 3-same/vector FP edge cases). Unimplemented opcodes
+  raise a guest UNDEF instead of silently misbehaving; `hv/hv` prints the first
+  UNDEFs and keeps the guest alive.
+- The GPU runner uses host-side servicing between instruction slices; a persistent
+  CUDA kernel with a mapped control block/doorbell is future work.
+- No hardware acceleration of address translation; the guest MMU walk/TLB is
+  software-emulated in the interpreter (guest RAM itself stays in host RAM).
+- `hv/hv` emits real telemetry (`steps`, `mips`, `pc`, `el`, `exc`, `undef`, UART
+  bytes) used by the panel node agent; no synthetic values are reported in real
+  mode.
+- Panel real mode spawns `hv/hv`/`gpuvm-sys` via the node agent (`GPUVM_BACKEND`,
+  `GPUVM_KERNEL`, `GPUVM_INITRD`, `GPUVM_IMAGES_DIR`, ...); VM lifecycle commands
+  are queued through heartbeats and reports come from the hypervisor process.

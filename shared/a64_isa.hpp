@@ -2285,6 +2285,111 @@ GPUVM_HD bool a64_step(A64State& s) {
     return true;
   }
 
+  // AdvSIMD three different (widening / narrowing long):
+  // 0 Q U 0 1110 size 1 Rm opcode 00 Rn Rd.
+  if ((inst & 0x9F200C00u) == 0x0E200000u) {
+    bool Q = ((inst >> 30) & 1u) != 0;
+    bool U = ((inst >> 29) & 1u) != 0;
+    uint32_t size = (inst >> 22) & 3u;
+    uint32_t opcode = (inst >> 12) & 0xFu;
+    uint32_t rm = (inst >> 16) & 31u;
+    uint32_t rn = (inst >> 5) & 31u;
+    uint32_t rd = inst & 31u;
+    if (size == 3u) GV_UNDEF();
+    unsigned bits = 8u << size;
+    unsigned dbits = bits * 2u;
+    unsigned elems = 64u / bits;
+    uint64_t out_lo = 0, out_hi = 0;
+    if (opcode == 0x0u || opcode == 0x2u || opcode == 0x5u || opcode == 0x7u ||
+        opcode == 0x8u || opcode == 0xau || opcode == 0xcu) {
+      // long operations: narrow source half (selected by Q) -> 128-bit wide.
+      unsigned base = Q ? elems : 0u;
+      uint64_t av[8], bv[8];
+      for (unsigned i = 0; i < elems; ++i) {
+        av[i] = vec_get_lane(s, rn, base + i, bits);
+        bv[i] = vec_get_lane(s, rm, base + i, bits);
+      }
+      for (unsigned i = 0; i < elems; ++i) {
+        uint64_t a = av[i], b = bv[i], r = 0;
+        if (opcode == 0x0u || opcode == 0x2u) { // SADDL/UADDL, SSUBL/USUBL
+          if (U) r = (opcode == 0x0u) ? (a + b) : (a - b);
+          else {
+            int64_t sa = (int64_t)sext(a, bits), sb = (int64_t)sext(b, bits);
+            r = (opcode == 0x0u) ? (uint64_t)(sa + sb) : (uint64_t)(sa - sb);
+          }
+        } else if (opcode == 0x5u || opcode == 0x7u) { // SABAL/UABAL, SABDL/UABDL
+          uint64_t diff;
+          if (U) diff = (a > b) ? (a - b) : (b - a);
+          else {
+            int64_t sa = (int64_t)sext(a, bits), sb = (int64_t)sext(b, bits);
+            int64_t d = sa - sb;
+            diff = (d < 0) ? (uint64_t)(-d) : (uint64_t)d;
+          }
+          if (opcode == 0x5u) diff += vec_get_lane(s, rd, i, dbits);
+          r = diff;
+        } else if (opcode == 0x8u || opcode == 0xau || opcode == 0xcu) {
+          // SMLAL/UMLAL, SMLSL/UMLSL, SMULL/UMULL
+          uint64_t prod;
+          if (U) prod = a * b;
+          else prod = (uint64_t)((int64_t)sext(a, bits) * (int64_t)sext(b, bits));
+          if (opcode == 0x8u) prod += vec_get_lane(s, rd, i, dbits);
+          else if (opcode == 0xau) prod = vec_get_lane(s, rd, i, dbits) - prod;
+          r = prod;
+        }
+        unsigned off = i * dbits;
+        if (off < 64u) out_lo |= (r & ones(dbits)) << off;
+        else out_hi |= (r & ones(dbits)) << (off - 64u);
+      }
+      s.vlo[rd] = out_lo;
+      s.vhi[rd] = out_hi;
+      return true;
+    }
+    if (opcode == 0x1u || opcode == 0x3u) {
+      // SADDW/UADDW, SSUBW/USUBW: wide destination lanes +/- widened narrow Vm half.
+      unsigned base = Q ? elems : 0u;
+      uint64_t bv[8];
+      for (unsigned i = 0; i < elems; ++i) bv[i] = vec_get_lane(s, rm, base + i, bits);
+      for (unsigned i = 0; i < elems; ++i) {
+        uint64_t a = vec_get_lane(s, rn, i, dbits);
+        uint64_t b = bv[i];
+        uint64_t wb = U ? b : (uint64_t)sext(b, bits);
+        uint64_t r = (opcode == 0x1u) ? (a + wb) : (a - wb);
+        unsigned off = i * dbits;
+        if (off < 64u) out_lo |= (r & ones(dbits)) << off;
+        else out_hi |= (r & ones(dbits)) << (off - 64u);
+      }
+      s.vlo[rd] = out_lo;
+      s.vhi[rd] = out_hi;
+      return true;
+    }
+    if (opcode == 0x4u || opcode == 0x6u) {
+      // ADDHN/RADDHN, SUBHN/RSUBHN: 128-bit source -> narrow half (Q).
+      unsigned lanes = 128u / dbits;
+      bool round = U;
+      out_lo = Q ? s.vlo[rd] : 0ULL;
+      out_hi = 0ULL;
+      for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t a = vec_get_lane(s, rn, i, dbits);
+        uint64_t b = vec_get_lane(s, rm, i, dbits);
+        __int128 val;
+        if (opcode == 0x4u) {
+          val = (__int128)a + (__int128)b;
+        } else {
+          val = (__int128)(int64_t)sext(a, dbits) - (__int128)(int64_t)sext(b, dbits);
+        }
+        if (round) val += ((__int128)1) << (bits - 1u);
+        uint64_t r = ((uint64_t)(val >> bits)) & ones(bits);
+        unsigned off = (Q ? 64u : 0u) + i * bits;
+        if (off < 64u) out_lo |= r << off;
+        else out_hi |= r << (off - 64u);
+      }
+      s.vlo[rd] = out_lo;
+      s.vhi[rd] = out_hi;
+      return true;
+    }
+    GV_UNDEF();
+  }
+
   // Advanced SIMD three same (integer): 0 Q U 01110 size 1 Rm opcode 1 Rn Rd.
   if ((inst & 0x9F200400u) == 0x0E200400u) {
     bool Q = ((inst >> 30) & 1u) != 0;
@@ -3297,6 +3402,58 @@ GPUVM_HD bool a64_step(A64State& s) {
         vec_set_lane(s, rd, i, bits, r);
       }
       if (!Q) s.vhi[rd] = 0;
+      return true;
+    }
+    if (opcode >= 0x10u && opcode <= 0x13u) {
+      // SHRN/RSHRN/SQSHRUN/SQRSHRUN/SQSHRN/SQRSHRN/UQSHRN/UQRSHRN.
+      if (size >= 3u) GV_UNDEF();
+      unsigned esize = 8u << size;
+      unsigned sbits = esize * 2u;
+      unsigned lanes = 128u / sbits;
+      int shift = (int)(2u * esize) - (int)immhb;
+      if (shift <= 0 || (unsigned)shift > esize) GV_UNDEF();
+      bool round = (opcode & 1u) != 0;
+      bool sat = U || opcode >= 0x12u;
+      bool signed_in = (!U) || (opcode < 0x12u);
+      uint64_t vals[8];
+      for (unsigned i = 0; i < lanes; ++i)
+        vals[i] = vec_get_lane(s, rn, i, sbits);
+      uint64_t out_lo = Q ? s.vlo[rd] : 0ULL;
+      uint64_t out_hi = 0ULL;
+      uint64_t dmax = ones(esize);
+      for (unsigned i = 0; i < lanes; ++i) {
+        uint64_t a = vals[i], r = 0;
+        if (!sat) {
+          unsigned __int128 v = a;
+          if (round) v += ((unsigned __int128)1) << (shift - 1);
+          r = (uint64_t)(v >> shift) & dmax;
+        } else if (signed_in) {
+          __int128 sv = (__int128)(int64_t)sext(a, sbits);
+          if (round) sv += ((__int128)1) << (shift - 1);
+          __int128 sh = sv >> shift;
+          if (U) { // SQSHRUN: signed -> unsigned saturate
+            if (sh < 0) r = 0;
+            else if ((unsigned __int128)sh > dmax) r = dmax;
+            else r = (uint64_t)sh;
+          } else { // SQSHRN: signed -> signed saturate
+            int64_t lo = -(int64_t)(1ULL << (esize - 1u));
+            int64_t hi = (int64_t)((1ULL << (esize - 1u)) - 1ULL);
+            if (sh < lo) sh = lo;
+            if (sh > hi) sh = hi;
+            r = (uint64_t)sh & dmax;
+          }
+        } else { // UQSHRN: unsigned -> unsigned saturate
+          unsigned __int128 uv = a;
+          if (round) uv += ((unsigned __int128)1) << (shift - 1);
+          uint64_t sh = (uint64_t)(uv >> shift);
+          r = (sh > dmax) ? dmax : sh;
+        }
+        unsigned off = (Q ? 64u : 0u) + i * esize;
+        if (off < 64u) out_lo |= r << off;
+        else out_hi |= r << (off - 64u);
+      }
+      s.vlo[rd] = out_lo;
+      s.vhi[rd] = out_hi;
       return true;
     }
     if (opcode == 0x14u) { // SSHLL / USHLL

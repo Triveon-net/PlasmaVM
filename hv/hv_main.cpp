@@ -181,6 +181,12 @@ int main(int argc, char** argv) {
   double mips = elapsed > 0 ? ((double)steps / ((double)elapsed / 1e9)) / 1e6 : 0.0;
   vm.finish_stats("hv", steps, (double)elapsed / 1e6, (double)elapsed / 1e6, mips);
   vm.cleanup();
+  if (m.reset_requested) {
+    fprintf(stderr, "hv: reboot requested (PSCI SYSTEM_RESET), restarting VM\n");
+    fflush(stderr);
+    execv("/proc/self/exe", argv);
+    return 0;
+  }
   if (steps >= opt.maxSteps && !m.power_off) return 124;
   return m.exit_code;
 }

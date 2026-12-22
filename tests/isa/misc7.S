@@ -149,10 +149,47 @@ _start:
     fmov d1, x4
     shl d0, d1, #32
     str d0, [sp, #288]
+    // reload narrowing test sources (v0 was modified by the fmov test above)
+    ldr q0, [sp, #400]
+    ldr q1, [sp, #416]
+    // [296] zero slot
+    str xzr, [sp, #296]
+    // [304] saddw v2.4s, v0.4s, v1.4h
+    saddw v2.4s, v0.4s, v1.4h
+    str q2, [sp, #304]
+    // [320] shrn v2.2s, v0.2d, #32
+    shrn v2.2s, v0.2d, #32
+    str d2, [sp, #320]
+    str xzr, [sp, #328]
+    // [336] shrn2 v2.4s, v1.2d, #20 (lower half preserved from v0)
+    mov v2.16b, v0.16b
+    shrn2 v2.4s, v1.2d, #20
+    str q2, [sp, #336]
+    // [352] rshrn v2.2s, v0.2d, #32
+    rshrn v2.2s, v0.2d, #32
+    str d2, [sp, #352]
+    // [360] sqshrn v2.2s, v0.2d, #32
+    sqshrn v2.2s, v0.2d, #32
+    str d2, [sp, #360]
+    // [368] uqshrn v2.2s, v0.2d, #32
+    uqshrn v2.2s, v0.2d, #32
+    str d2, [sp, #368]
+    // [376] sqshrun v2.2s, v0.2d, #32
+    sqshrun v2.2s, v0.2d, #32
+    str d2, [sp, #376]
+    // [384] saddl v2.4s, v0.4h, v1.4h
+    saddl v2.4s, v0.4h, v1.4h
+    str q2, [sp, #384]
+    // [432] smull v2.4s, v0.4h, v1.4h
+    smull v2.4s, v0.4h, v1.4h
+    str q2, [sp, #432]
+    // [448] addhn v2.2s, v0.2d, v1.2d
+    addhn v2.2s, v0.2d, v1.2d
+    str d2, [sp, #448]
 
     mov x0, #1
     mov x1, sp
-    mov x2, #296
+    mov x2, #456
     mov x8, #64
     svc #0
 

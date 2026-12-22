@@ -34,6 +34,7 @@ chmod +x "$TMP/bin/busybox"
 QEMU="${QEMU:-$ROOT/.tools/root/usr/bin/qemu-aarch64-static}"
 if [ -x "$QEMU" ]; then
   "$QEMU" "$TMP/bin/busybox" --list 2>/dev/null | while read -r applet; do
+    [ "$applet" = "busybox" ] && continue
     ln -sf busybox "$TMP/bin/$applet"
   done
 else
@@ -42,13 +43,13 @@ else
   done
 fi
 
-find "$MODDIR" \
+find "$MODDIR" \( \
   -path '*/drivers/block/virtio_blk.ko' -o \
   -path '*/drivers/net/virtio_net.ko' -o \
   -path '*/drivers/net/net_failover.ko' -o \
   -path '*/net/core/failover.ko' -o \
   -path '*/drivers/char/hw_random/virtio-rng.ko' \
-  -exec cp {} "$TMP/lib/modules/" \;
+  \) -exec cp {} "$TMP/lib/modules/" \;
 
 cp "$ROOT/guest/initrd-init.sh" "$TMP/init"
 chmod +x "$TMP/init"

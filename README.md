@@ -5,13 +5,16 @@ als CUDA-Thread auf der GPU läuft, der Guest-RAM aber normaler Host-RAM bleibt.
 clusterfähige Control Plane mit Dark-Mode-Webpanel (Go/Goravel + Vanilla HTML/CSS/JS), die
 Nodes, mehrere GPUs pro Host und VMs überwacht und steuert.
 
-> Status: Phase 0/1 des Hypervisor-Kerns sind als Prototyp lauffähig: ein gemeinsamer
-> AArch64-Interpreter läuft als CPU-Referenz und als CUDA-Kernel auf der GPU, mit
-> differential-getesteten Testprogrammen gegen QEMU (ALU, Memory, Branches, Benchmark) —
-> siehe [`docs/findings.md`](docs/findings.md). Der volle Ubuntu-Boot (Phasen 2–5: komplettes
-> A64 inkl. FP/NEON, Exceptions/MMU/GIC/Timer, virtio, Linux/Ubuntu, Netzwerk) steht noch aus.
+> Status: Der Hypervisor-Kern (Phasen 0–5) ist als Prototyp lauffähig. Ein gemeinsamer
+> AArch64-Interpreter (`shared/a64_isa.hpp`) läuft als CPU-Referenz und als CUDA-Kernel auf
+> der GPU. System-Modus (EL0/EL1, Exceptions, MMU/TLB, GICv2, Arch-Timer, PL011, PSCI,
+> virtio-blk/rng/net, DTB, libslirp-Netzwerk) bootet eine echte **Ubuntu 22.04.5 arm64**-Rootfs
+> auf virtio-blk bis `multi-user.target`: DHCP, DNS, HTTP, SSH-Hostforwarding, `systemd`
+> (`networkd`/`resolved`/`timesyncd`/`sshd`) und Python funktionieren; `systemctl --failed`
+> ist leer. ISA-Differentialtests (12 Programme inkl. FP/NEON/System) laufen byte-genau gegen
+> QEMU auf CPU und GPU — Details/Messwerte in [`docs/findings.md`](docs/findings.md).
 > Das Webpanel, die Cluster-API, der Scheduler mit den harten Single-GPU-Regeln und der echte
-> Node-Agent (`nvidia-smi`) sind bereits lauffähig; Demo-Daten sind strikt opt-in.
+> Node-Agent (`nvidia-smi` + Hypervisor-Runtime) sind lauffähig; Demo-Daten sind strikt opt-in.
 
 ## Harte Regeln
 
@@ -56,29 +59,76 @@ Seeds, Jitter-Metriken, Fake-Konsolen und simulierte Nodes existieren **nur** be
 `PANEL_DEMO_MODE=true` (eigenes State-File, klar als „Demo-Daten“ gebrandet; Test
 `TestRealModeHasNoFakeData` erzwingt die Trennung).
 
-## Hypervisor-Kern (Phase 0/1)
+## Hypervisor-Kern (Phasen 0–5)
 
-Der gemeinsame AArch64-Kern liegt in `shared/a64_isa.hpp` (host + device).
+Der gemeinsame AArch64-Kern liegt in `shared/a64_isa.hpp` (host + device); Platform
+(GIC/Timer/PL011/PSCI/virtio/DTB/slirp) in `hv/machine.hpp`, `hv/hv_platform.*`,
+`hv/dtb.hpp`, `hv/net_slirp.hpp`.
 
 ```bash
-# CPU-Referenz + GPU-Runner bauen
-make all
-
-# Cross-Tools (aarch64 binutils + qemu-aarch64-static) ohne Root nach .tools/root holen
+# Cross-Tools (aarch64 binutils + qemu-aarch64-static + libslirp-dev) ohne Root holen
 ./scripts/fetch_tools.sh
 
-# Differential-Tests: jedes tests/isa/*.S gegen QEMU-Oracle, CPU-Ref und GPU (VRAM + zero-copy)
-./scripts/run_isa_tests.sh
+# CPU-Referenz + User-Mode GPU-Runner bauen
+make all
 
-# Einzelnes Programm direkt auf der GPU ausführen (Raw-Image, geladen bei 0x400000)
-./gpu/gpuvm-gpu --raw /tmp/alu.bin --base 0x400000 --cache vram
-./gpu/gpuvm-gpu --raw /tmp/alu.bin --base 0x400000 --cache zero-copy
+# Differential-Tests: jedes tests/isa/*.S gegen QEMU-Oracle, CPU-Ref und GPU (VRAM + zero-copy)
+GPUVM_TOOLS_ROOT=.tools/root ./scripts/run_isa_tests.sh
+
+# System-Mode CPU-Referenz bauen (mit libslirp für --net)
+make hv
+
+# System-Mode CUDA-Runner bauen (zero-copy Guest-RAM im Host-RAM)
+make gpu-sys
 ```
 
-Gemessen auf der RTX 2060 (Details in [`docs/findings.md`](docs/findings.md)):
-CPU-Referenz ~30–33 MIPS, GPU-Interpreter ~2.0 MIPS bei 1 CUDA-Thread = 1 vCPU,
-QEMU TCG ~627 MIPS im selben Benchmark. Alle ISA-Tests (ALU, Memory, Branches,
-Benchmark) stimmen byte-genau mit QEMU überein — auf CPU und GPU in beiden Cache-Modi.
+### Ubuntu ARM64 booten
+
+Der Guest braucht Kernel (`Image`), initramfs und ext4-Rootfs. Die Skripte dokumentieren
+den kompletten Bauweg:
+
+```bash
+# Ubuntu 22.04 arm64 cloud rootfs + linux-modules-<ver>-generic extrahieren,
+# Rootfs konfigurieren (DHCP, SSH, Timeouts, udev/net-Fix, schlanke Services), ext4 bauen:
+UBUNTU_ROOT_TAR=/tmp/ubuntu-root.tar.xz \
+LINUX_MODULES_DEB=/tmp/linux-modules.deb \
+SSH_PUBKEY_FILE=/tmp/gpuvm_sshkey.pub \
+ROOT_PASSWORD_HASH="$(openssl passwd -6 gpuvm)" \
+OUT=/tmp/gpuvm-root.ext4 ./scripts/build_ubuntu_rootfs.sh
+
+# BusyBox-Initramfs (lädt virtio_blk/net/rng, setzt Wallclock aus bootargs, erzeugt SSH-Hostkey):
+ROOTFS_DIR=/tmp/rootfs \
+BUSYBOX_BIN=/tmp/busybox-arm64/bin/busybox \
+OUT=/tmp/gv-initrd.cpio.gz ./scripts/build_guest_initrd.sh
+
+# Booten (CPU-Referenz, 512 MiB RAM, slirp-Netz, SSH auf Host-Port 2222):
+./hv/hv --kernel /tmp/vmlinuz.raw --initrd /tmp/gv-initrd.cpio.gz \
+  --disk /tmp/gpuvm-root.ext4 \
+  --bootargs "console=ttyAMA0,115200 loglevel=4 root=/dev/vda rw rootwait panic=-1" \
+  --ram-mb 512 --net --hostfwd tcp:2222:10.0.2.15:22 --rng
+
+ssh -i /tmp/gpuvm_sshkey -p 2222 root@127.0.0.1
+```
+
+Optionen: `--max-steps 0` (unbegrenzt), `--no-uart` (kein Live-UART auf stdout),
+`--uart-log FILE`, `--hostfwd tcp|udp:hostport:guestip:guestport`, `--rng`.
+Die Host-Stdin wird als PL011-RX in den Guest gespeist.
+
+Gemessene Werte auf dem Dev-Host (AMD A8-6600K, 31 GB RAM, RTX 2060, Details in
+[`docs/findings.md`](docs/findings.md)):
+
+| Backend / Modus | Guest-MIPS | Anmerkung |
+|---|---:|---|
+| CPU-Referenz, User-Mode-Benchmark | ~30–33 MIPS | 1 Thread |
+| CPU-Referenz, System-Mode-Boot | ~11–14 MIPS | Ubuntu-Boot ~7–11 min |
+| GPU RTX 2060, User-Mode (`gpuvm-gpu`) | ~2.0 MIPS | 1 CUDA-Thread = 1 vCPU, 1/32 Warp-Lanes |
+| GPU RTX 2060, System-Mode (`gpuvm-sys`) | ~0.72 MIPS | zero-copy Host-RAM; Traps/Timer/Slirp hostseitig |
+| QEMU TCG (User-Mode-Referenz) | ~627 MIPS | Oracle, nicht Teil des Hypervisors |
+
+Der GPU-System-Mode-Runner führt denselben AArch64-Interpreter als CUDA-Thread aus
+(Guest-RAM bleibt gepinnter Host-RAM, zero-copy über PCIe). Ein vollständiger Ubuntu-Boot
+ist auf der RTX 2060 wegen der Host-Roundtrips pro Trap/Slice unpraktisch langsam; die
+ISA- und System-Pfade werden auf CPU vollständig getestet und auf GPU gegengeprüft.
 
 ## Node-Agent (Cluster)
 
@@ -95,8 +145,21 @@ NODE_ID=node-4 NODE_NAME=gpu-node-04 \
 /tmp/gpuvm-nodeagent
 ```
 
-Ohne Heartbeat (> 15 s) markiert der Coordinator die Node automatisch als offline. Im Panel
-unter **Nodes & Cluster** lassen sich alternativ simulierte Nodes mit 1–8 GPUs hinzufügen.
+Ohne Heartbeat (> 15 s) markiert der Coordinator die Node automatisch als offline.
+Im Echtbetrieb startet der Node-Agent echte Hypervisor-Prozesse (`hv/hv` bzw.
+`gpu/gpuvm-sys`) für VM-Kommandos aus der Control Plane und meldet deren echte Telemetrie
+(Steps/MIPS/PC/Console) zurück. Relevante Env-Variablen:
+
+| Variable | Bedeutung |
+|---|---|
+| `GPUVM_BACKEND` | `cpu` (Default) oder `gpu` |
+| `GPUVM_BIN` | Pfad zu `hv/hv` bzw. `gpu/gpuvm-sys` |
+| `GPUVM_KERNEL`, `GPUVM_INITRD` | Kernel-`Image` / Initramfs |
+| `GPUVM_IMAGES_DIR` | Verzeichnis für Disk-Images (`<vm-id>.img`) |
+| `GPUVM_BOOTARGS`, `GPUVM_EXTRA_ARGS`, `GPUVM_NET`, `GPUVM_RNG` | Boot-/Device-Optionen |
+
+Im Panel unter **Nodes & Cluster** lassen sich alternativ simulierte Nodes mit 1–8 GPUs
+hinzufügen (nur bei `PANEL_DEMO_MODE=true`).
 
 ## Panel-Funktionen (MVP)
 
@@ -106,7 +169,7 @@ unter **Nodes & Cluster** lassen sich alternativ simulierte Nodes mit 1–8 GPUs
   Hypervisor-Telemetrie; Demo nur im Demo-Modus), GPU-Karten, VM-Tabelle, Live-Sparkline, Event-Feed.
 - **Node-Ansicht:** GPU-Inventar (Modell, PCI, SMs, Cores, VRAM, Temp/Power/Util), VMs, Aktionen.
 - **VM-Ansicht:** Status, GPU-Pinning, vCPU/RAM/VRAM/Disk, Start/Stop/Reboot/Kill,
-  Bearbeiten/Löschen, simulierte serielle Konsole, VM-Events.
+  Bearbeiten/Löschen, Live-UART-Konsole (echte Hypervisor-Ausgabe im Echtbetrieb), VM-Events.
 - **Cluster-Ansicht:** Node-Liste, Registrierungs-API (curl-Beispiel), Placement-Invarianten.
 - **Events & Tasks:** Filterbare Historie aller Aktionen/Scheduler-Entscheidungen.
 - **Auth:** signiertes Session-Cookie (HMAC-SHA256, HttpOnly, SameSite=Lax), Rollen
@@ -140,6 +203,9 @@ Codes wie `gpu_cores_exceeded`, `gpu_node_mismatch`, `insufficient_gpu_cores`,
 ## Tests
 
 ```bash
+# ISA-Differentialtests (QEMU vs. CPU-Referenz vs. GPU, VRAM + zero-copy)
+GPUVM_TOOLS_ROOT=.tools/root ./scripts/run_isa_tests.sh
+
 cd panel
 go test ./scheduler ./nodeagent ./app/services
 # API-Smoke-Test gegen laufenden Server:
@@ -156,13 +222,17 @@ keine synthetischen Metriken, Demo-State wird nie geladen).
 ```
 PLAN.md                  # vollständiger Hypervisor-/Panel-/Cluster-Plan
 Makefile                 # CPU-Ref + GPU-Runner bauen, Tests
-shared/a64_isa.hpp       # gemeinsamer AArch64-Kern (Host + CUDA Device)
-ref/cpu_main.cpp         # CPU-Referenz-Interpreter + Syscall-Emulation
-ref/                     # baut ref/a64ref
-gpu/vcpu_runner.cu       # CUDA-Kernel + Runner (VRAM-Mirror / Zero-Copy)
-tests/isa/               # *.S Differential-Tests (ALU, Memory, Branch, Bench)
-scripts/                 # fetch_tools.sh, run_isa_tests.sh
-docs/findings.md         # Messergebnisse Phase 0/1
+shared/a64_isa.hpp       # gemeinsamer AArch64-Kern (Host + CUDA Device), User + System Mode
+ref/cpu_main.cpp         # CPU-Referenz-Interpreter (User-Mode) + Syscall-Emulation
+hv/                      # System-Mode-Plattform: machine.hpp, dtb.hpp, net_slirp.hpp,
+                         # hv_platform.*, hv_main.cpp (CPU-Runner)
+gpu/vcpu_runner.cu       # User-Mode CUDA-Kernel + Runner (VRAM-Mirror / Zero-Copy)
+gpu/gpuvm_sys.cu         # System-Mode CUDA-Runner (zero-copy Guest-RAM im Host-RAM)
+guest/                   # Initramfs-Init + Rootfs-Postinstall (Ubuntu arm64)
+tests/isa/               # *.S Differential-Tests (ALU, Memory, Branch, FP, NEON, System, Bench)
+scripts/                 # fetch_tools.sh, run_isa_tests.sh, build_guest_initrd.sh,
+                         # build_ubuntu_rootfs.sh
+docs/findings.md         # Messergebnisse, Bugs, System-Mode-Status
 panel/                   # Go + Goravel Control Plane & Webpanel
   app/http/              # Controller, Auth-Middleware
   app/services/          # Store, Simulator, Auth, Persistenz
@@ -179,8 +249,9 @@ panel/                   # Go + Goravel Control Plane & Webpanel
 
 Der Hypervisor-Kern (AArch64-Interpreter auf CUDA, Host-RAM + VRAM-Cache, MMU/TLB, GIC/Timer,
 virtio, Linux/Ubuntu-Boot, Performance-Messung) folgt dem Phasenplan in [`PLAN.md`](PLAN.md).
-Die Control Plane ist so gebaut, dass der Node-Agent später die echten `gpuvm`-Prozesse startet
-und Telemetrie aus dem GPU-Control-Block liefert.
+Die Control Plane startet echte `gpuvm`-Prozesse über den Node-Agent und zeigt ausschließlich
+deren echte Telemetrie; der persistente GPU-Kernel mit Control-Block/Doorbell sowie
+vollständige ISA-Abdeckung über die getesteten Programme hinaus sind nächste Schritte.
 
 ## Lizenz
 

@@ -605,12 +605,17 @@ Node-Agent (`nvidia-smi`-Detektion + Heartbeat), Persistenz, Auth, Tests und API
 Demo-/Sim-Daten sind strikt opt-in (`PANEL_DEMO_MODE`, Default aus); Echtbetrieb zeigt nur echte
 Agent-/Hypervisor-Daten.
 
-Phase 0 (Subset) und Phase 1 (MVP) sind umgesetzt: gemeinsamer AArch64-Kern (`shared/a64_isa.hpp`)
-für CPU-Referenz (`ref/cpu_main.cpp`) und CUDA-Kernel (`gpu/vcpu_runner.cu`), QEMU-Differential-Tests
-(`tests/isa/*.S`, 5 Suites inkl. Benchmark) und Messung — Details in `docs/findings.md`.
-Gemessen: CPU-Ref ~30–33 MIPS, GPU-Interpreter ~2.0 MIPS (1 Thread = 1 vCPU, RTX 2060),
-QEMU TCG ~627 MIPS; alle Tests matchen QEMU byte-genau (CPU + GPU, VRAM- und Zero-Copy-Modus).
+Phasen 0–5 sind als Prototyp umgesetzt: gemeinsamer AArch64-Kern (`shared/a64_isa.hpp`) für
+CPU-Referenz (`ref/cpu_main.cpp`), User-Mode-GPU-Runner (`gpu/vcpu_runner.cu`) und
+System-Mode-Plattform (`hv/`, `gpu/gpuvm_sys.cu`); QEMU-Differential-Tests (`tests/isa/*.S`,
+12 Suites inkl. FP/NEON/Misc/System/Benchmark, CPU + GPU in VRAM- und Zero-Copy-Modus).
+Die Ubuntu-22.04.5-arm64-Rootfs bootet auf virtio-blk bis systemd `multi-user.target`
+(DHCP/DNS/HTTP/SSH/resolved/networkd/timesyncd; `systemctl --failed` leer); Details und
+Messwerte stehen in `docs/findings.md` (CPU-System-Mode ~11–14 MIPS, Ubuntu-Boot ~7,5 min;
+GPU-System-Mode zero-copy ~0.72 MIPS; GPU-User-Mode ~2.0 MIPS).
+Die Control Plane ist an den echten Node-Agent/VM-Runtime angedockt (keine Fake-Werte im
+Echtbetrieb).
 
-Noch offen: Phase 2 (volles A64 inkl. FP/NEON/Exclusives, Decoded-Block-Cache, Page-Cache/RISU-Fuzz),
-Phase 3 (Guest-Exceptions, MMU/TLB, GIC/Timer, PL011, PSCI), Phase 4/5 (virtio, DTB, Linux/Ubuntu-Boot,
-Netzwerk, Härtung), persistenter Kernel + Control-Block sowie Andocken der Runtime an die Control Plane.*
+Nächste Schritte: persistent CUDA-Kernel + Control-Block/Doorbell, Page-Cache/Decoded-Block-Cache,
+Restliche ISA-Abdeckung/RISU-Fuzzing, Hardware-nahe Beschleunigung der MMU/Traps und breitere
+Distro-/Lasttests auf der GPU.*
