@@ -27,36 +27,17 @@
     }                                                                                     \
   } while (0)
 
-// Single-vCPU kernel: the ~15 KB CPU state lives in shared memory (fast).
-__global__ void __launch_bounds__(32, 1) vcpu_sys_kernel1(gpuvm::A64State* states,
-                                                          uint64_t slice,
-                                                          uint64_t* steps_done) {
+// One block per vCPU; thread 0 of each block executes its vCPU against a
+// per-block shared-memory state (fast path). Threads 1..31 of each block idle.
+// This keeps each vCPU on the fast shared-memory path while running many vCPUs
+// concurrently (one block = one vCPU = one CUDA core lane, 1 warp reserved).
+__global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states,
+                                                         int nvcpus, uint64_t slice,
+                                                         uint64_t* steps_done) {
   __shared__ gpuvm::A64State sh;
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx != 0) return;
+  int idx = blockIdx.x;
+  if (idx >= nvcpus || threadIdx.x != 0) return;
   sh = states[idx];
-  for (unsigned i = 0; i < gpuvm::A64State::ICACHE_LINES; ++i)
-    sh.icache_tags[i] = gpuvm::A64State::ICACHE_INVALID_TAG;
-  uint64_t steps = 0;
-  while (steps < slice) {
-    bool cont = gpuvm::a64_step(sh);
-    ++steps;
-    if (!cont) {
-      if (sh.sys_mode && sh.trap == gpuvm::TRAP_NONE) continue; // exception delivered
-      break;
-    }
-  }
-  states[idx] = sh;
-  steps_done[idx] = steps;
-}
-
-// Multi-vCPU kernel: each thread runs one vCPU (state in per-thread local memory).
-__global__ void __launch_bounds__(32, 1) vcpu_sys_kernelN(gpuvm::A64State* states,
-                                                          int nvcpus, uint64_t slice,
-                                                          uint64_t* steps_done) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= nvcpus) return;
-  gpuvm::A64State sh = states[idx];
   if (!sh.running) { steps_done[idx] = 0; return; }
   for (unsigned i = 0; i < gpuvm::A64State::ICACHE_LINES; ++i)
     sh.icache_tags[i] = gpuvm::A64State::ICACHE_INVALID_TAG;
@@ -262,13 +243,7 @@ int main(int argc, char** argv) {
                           (size_t)nvcpus * sizeof(gpuvm::A64State), cudaMemcpyHostToDevice));
 
     CUDA_CHECK(cudaEventRecord(evStart));
-    if (nvcpus == 1) {
-      vcpu_sys_kernel1<<<1, 1>>>(deviceStates, budget, deviceSteps);
-    } else {
-      int threads = 32;
-      int blocks = (nvcpus + threads - 1) / threads;
-      vcpu_sys_kernelN<<<blocks, threads>>>(deviceStates, nvcpus, budget, deviceSteps);
-    }
+    vcpu_sys_kernel<<<nvcpus, 32>>>(deviceStates, nvcpus, budget, deviceSteps);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(evStop));
     CUDA_CHECK(cudaStreamSynchronize(0));
