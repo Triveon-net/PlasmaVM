@@ -136,6 +136,10 @@ Hinweis: Der GPU-System-Runner ist mit ~0,6–0,8 MIPS rund 15–20× langsamer 
 (ein CUDA-Thread = eine Warp-Lane); ein vollständiger Ubuntu-Boot dauert dort entsprechend
 lange. Mit `earlycon=pl011,0x09000000` erscheinen die ersten Kernel-Zeilen nach ca. 60–90 Mio.
 Guest-Schritten (~1,5–2,5 min auf der GPU), danach zeigt die Konsole laufend Boot-Fortschritt.
+Bei 4096 MB RAM kommt zwischen `efi: UEFI not found.` und den nächsten Zeilen eine stille
+Kernel-Init-Phase von ~40 Mio. Schritten (auf der CPU-Referenz genauso; 512–1024 MB sind für
+GPU-Tests deutlich schneller). Die Panel-Konsole zeigt oberhalb der Ausgabe live Schritte,
+MIPS und PC des vCPU-Threads an, damit sichtbar ist, dass der Guest weiterrechnet.
 Der GPU-Prozess ist währenddessen in `nvidia-smi` sichtbar und der Host-Prozess selbst
 verbraucht nur wenig CPU (Slice-Orchestrierung, Devices/slirp).
 

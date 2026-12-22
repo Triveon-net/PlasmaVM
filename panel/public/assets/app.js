@@ -855,6 +855,7 @@ function renderVM() {
             <span class="tag" id="vm-term-status">${isDemo() ? 'Demo · WebSocket' : 'verbindet…'}</span>
           </div>
           <div class="card-body">
+            <div class="console-meta" id="vm-console-progress">${esc(vm.status === 'running' ? `vCPU läuft auf ${live.backend === 'gpu' ? 'GPU' : (live.backend || 'CPU')} · ${fmtInt(live.steps)} Schritte · ${Number(live.throughput_mips || 0).toFixed(2)} MIPS · PC ${live.pc || '–'}` : `VM ${statusLabel(vm.status)}`)}</div>
             <div class="console terminal" id="vm-console" tabindex="0" role="textbox" aria-label="VM-Konsole" spellcheck="false">
               <pre class="console-text" id="vm-console-text">${consoleHtml || '<span class="console-empty">Keine Konsolenausgabe.</span>'}</pre>
             </div>
@@ -1471,6 +1472,7 @@ function applyTermMessage(term, msg) {
   if (msg.console) {
     term.vt.feed(msg.console);
     term.consoleDirty = true;
+    term.lastConsoleAt = Date.now();
   }
   pushVMTermHistory(term, msg.vm);
   updateTermView(term);
@@ -1533,6 +1535,16 @@ function updateTermView(term) {
   setText('vm-m-disk-w', fmtRate(vm.disk_write_bps));
   setText('vm-m-mips', `${(Number(vm.throughput_mips) || 0).toFixed(2)} MIPS`);
   setText('vm-m-pc', vm.pc || '–');
+  const progressEl = document.getElementById('vm-console-progress');
+  if (progressEl) {
+    if (vm.status === 'running') {
+      const idleSec = term.lastConsoleAt ? Math.floor((Date.now() - term.lastConsoleAt) / 1000) : 0;
+      const idle = idleSec >= 5 ? ` · Kernel rechnet (seit ${idleSec}s keine neue Ausgabe)` : '';
+      progressEl.textContent = `vCPU läuft auf ${vm.backend === 'gpu' ? 'GPU' : (vm.backend || 'CPU')} · ${fmtInt(vm.steps)} Schritte · ${(Number(vm.throughput_mips) || 0).toFixed(2)} MIPS · PC ${vm.pc || '–'}${idle}`;
+    } else {
+      progressEl.textContent = `VM ${statusLabel(vm.status)}`;
+    }
+  }
   setText('vm-legend-gpu', `${Math.round(gpuPct)}%`);
   setText('vm-legend-ram', `${Math.round(ramPct)}%`);
   setText('vm-legend-disk', fmtRate((Number(vm.disk_read_bps) || 0) + (Number(vm.disk_write_bps) || 0)));
@@ -1781,8 +1793,8 @@ function openVMForm(vmId = null, preselectNodeId = null) {
           </div>
           <div class="field">
             <label for="vm-memory">RAM (MB)</label>
-            <input class="input" id="vm-memory" type="number" min="128" step="128" value="${editing ? editing.memory_mb : 4096}" ${disabledAttr}>
-            <div class="field-help">Guest-RAM bleibt Host-RAM, GPU greift per Zero-Copy/Cache darauf zu.</div>
+            <input class="input" id="vm-memory" type="number" min="128" step="128" value="${editing ? editing.memory_mb : 1024}" ${disabledAttr}>
+            <div class="field-help">Guest-RAM bleibt Host-RAM, GPU greift per Zero-Copy/Cache darauf zu. 512–1024 MB empfohlen (große RAM-Größen verlängern die frühe Kernel-Init auf der GPU).</div>
           </div>
           <div class="field">
             <label for="vm-vram">VRAM (MB)</label>

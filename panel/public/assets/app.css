@@ -1022,6 +1022,19 @@ table.data .sub { display: block; font-size: 11px; color: var(--text-faint); }
 .console .line.dim { color: #7a8798; }
 .console .prompt { color: var(--green); }
 
+.console-meta {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-dim);
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  margin-bottom: 8px;
+  overflow-wrap: anywhere;
+}
+
 .console.terminal {
   height: 360px;
   padding: 12px 13px;
