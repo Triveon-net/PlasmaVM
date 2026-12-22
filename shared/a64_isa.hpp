@@ -462,7 +462,7 @@ GPUVM_HD bool pa_in_ram(const A64State& s, uint64_t pa, unsigned size) {
   return off <= s.ram_size && s.ram_size - off >= size;
 }
 
-GPUVM_NOINLINE bool pa_read(const A64State& s, uint64_t pa, unsigned size, uint64_t& out) {
+GPUVM_HD bool pa_read(const A64State& s, uint64_t pa, unsigned size, uint64_t& out) {
   if (!pa_in_ram(s, pa, size)) return false;
   uint64_t off = pa - s.ram_base;
   const uint8_t* p = s.ram + off;
@@ -496,7 +496,7 @@ GPUVM_NOINLINE bool pa_read(const A64State& s, uint64_t pa, unsigned size, uint6
   return true;
 }
 
-GPUVM_NOINLINE bool pa_write(A64State& s, uint64_t pa, unsigned size, uint64_t v) {
+GPUVM_HD bool pa_write(A64State& s, uint64_t pa, unsigned size, uint64_t v) {
   if (!pa_in_ram(s, pa, size)) return false;
   uint64_t off = pa - s.ram_base;
   if (s.dirty_map) s.dirty_map[(uint32_t)(off >> 12)] = 1;
@@ -800,59 +800,78 @@ GPUVM_NOINLINE bool a64_translate(A64State& s, uint64_t va, bool write, bool fet
   return false;
 }
 
-GPUVM_NOINLINE bool a64_fetch(A64State& s, uint64_t va, uint32_t& inst) {
-  GPUVM_PROF_T0;
-  uint64_t pa = va;
+GPUVM_NOINLINE bool a64_fetch_slow(A64State& s, uint64_t va, uint32_t& inst);
+
+GPUVM_HD bool a64_fetch(A64State& s, uint64_t va, uint32_t& inst) {
+  // Inline hot path: instruction line cache hit (MMU off, or MMU on with the
+  // VA->PA fetch cache already warm). No noinline call here, so the compiler
+  // can keep s.pc and other hot scalars in registers across instructions.
+  uint64_t pa;
   if (s.sctlr_el1 & 1ULL) {
     uint64_t va_page = va & ~0xFFFULL;
     if (s.ifetch_valid && s.ifetch_va_page == va_page && s.ifetch_el == s.el) {
       pa = s.ifetch_pa_page | (va & 0xFFFULL);
     } else {
-      uint32_t dfsc = 0;
-      if (!a64_translate(s, va, false, true, pa, dfsc)) {
-        uint32_t ec = (s.el == 0) ? 0x20u : 0x21u;
-        uint32_t esr = (ec << 26) | (1u << 25) | (dfsc & 0x3Fu);
-        a64_deliver(s, 0, esr, va, s.pc);
-        GPUVM_PROF_TICK(s, prof_fetch_cycles);
-        return false;
-      }
-      s.ifetch_va_page = va_page;
-      s.ifetch_pa_page = pa & ~0xFFFULL;
-      s.ifetch_el = s.el;
-      s.ifetch_valid = 1u;
+      return a64_fetch_slow(s, va, inst);
     }
+  } else {
+    pa = va;
   }
-  // Instruction line cache.
-  {
-    uint32_t ln = (uint32_t)(pa >> 7);
-    unsigned li = ln & (A64State::ICACHE_LINES - 1u);
-    if (s.icache_tags[li] == ln) {
-      inst = s.icache_words[li][(unsigned)((pa >> 2) & (A64State::ICACHE_LINE_WORDS - 1u))];
+  uint32_t ln = (uint32_t)(pa >> 7);
+  unsigned li = ln & (A64State::ICACHE_LINES - 1u);
+  if (s.icache_tags[li] == ln) {
+    inst = s.icache_words[li][(unsigned)((pa >> 2) & (A64State::ICACHE_LINE_WORDS - 1u))];
+    return true;
+  }
+  return a64_fetch_slow(s, va, inst);
+}
+
+GPUVM_NOINLINE bool a64_fetch_slow(A64State& s, uint64_t va, uint32_t& inst) {
+  GPUVM_PROF_T0;
+  uint64_t pa = va;
+  if (s.sctlr_el1 & 1ULL) {
+    uint32_t dfsc = 0;
+    if (!a64_translate(s, va, false, true, pa, dfsc)) {
+      uint32_t ec = (s.el == 0) ? 0x20u : 0x21u;
+      uint32_t esr = (ec << 26) | (1u << 25) | (dfsc & 0x3Fu);
+      a64_deliver(s, 0, esr, va, s.pc);
       GPUVM_PROF_TICK(s, prof_fetch_cycles);
-      return true;
+      return false;
     }
-    uint64_t line_pa = pa & ~(uint64_t)(A64State::ICACHE_LINE_BYTES - 1u);
-    if (pa_in_ram(s, line_pa, A64State::ICACHE_LINE_BYTES)) {
+    uint64_t va_page = va & ~0xFFFULL;
+    s.ifetch_va_page = va_page;
+    s.ifetch_pa_page = pa & ~0xFFFULL;
+    s.ifetch_el = s.el;
+    s.ifetch_valid = 1u;
+  }
+  uint32_t ln = (uint32_t)(pa >> 7);
+  unsigned li = ln & (A64State::ICACHE_LINES - 1u);
+  if (s.icache_tags[li] == ln) {
+    inst = s.icache_words[li][(unsigned)((pa >> 2) & (A64State::ICACHE_LINE_WORDS - 1u))];
+    GPUVM_PROF_TICK(s, prof_fetch_cycles);
+    return true;
+  }
+  uint64_t line_pa = pa & ~(uint64_t)(A64State::ICACHE_LINE_BYTES - 1u);
+  if (pa_in_ram(s, line_pa, A64State::ICACHE_LINE_BYTES)) {
 #if defined(__CUDA_ARCH__)
-      const uint8_t* srcp = s.ram + (line_pa - s.ram_base);
-      if ((((uintptr_t)srcp) & 15u) == 0 && (((uintptr_t)s.icache_words[li]) & 15u) == 0) {
-        const uint4* src = reinterpret_cast<const uint4*>(srcp);
-        uint4* dst = reinterpret_cast<uint4*>(s.icache_words[li]);
-        for (unsigned i = 0; i < A64State::ICACHE_LINE_BYTES / 16; ++i) dst[i] = src[i];
-      } else
+    const uint8_t* srcp = s.ram + (line_pa - s.ram_base);
+    if ((((uintptr_t)srcp) & 15u) == 0 && (((uintptr_t)s.icache_words[li]) & 15u) == 0) {
+      const uint4* src = reinterpret_cast<const uint4*>(srcp);
+      uint4* dst = reinterpret_cast<uint4*>(s.icache_words[li]);
+      for (unsigned i = 0; i < A64State::ICACHE_LINE_BYTES / 16; ++i) dst[i] = src[i];
+    } else
 #endif
-      {
-        for (unsigned i = 0; i < A64State::ICACHE_LINE_WORDS; ++i) {
-          uint64_t w = 0;
-          pa_read(s, line_pa + (uint64_t)i * 4, 4, w);
-          s.icache_words[li][i] = (uint32_t)w;
-        }
+    {
+      for (unsigned i = 0; i < A64State::ICACHE_LINE_WORDS; ++i) {
+        uint64_t w = 0;
+        pa_read(s, line_pa + (uint64_t)i * 4, 4, w);
+        s.icache_words[li][i] = (uint32_t)w;
       }
-      s.icache_tags[li] = ln;
-      inst = s.icache_words[li][(unsigned)((pa >> 2) & (A64State::ICACHE_LINE_WORDS - 1u))];
-      GPUVM_PROF_TICK(s, prof_fetch_cycles);
-      return true;
     }
+    s.icache_tags[li] = ln;
+    inst = s.icache_words[li][(unsigned)((pa >> 2) & (A64State::ICACHE_LINE_WORDS - 1u))];
+    GPUVM_PROF_TICK(s, prof_fetch_cycles);
+    return true;
   }
   uint64_t raw = 0;
   if (!pa_read(s, pa, 4, raw)) {
@@ -899,27 +918,30 @@ GPUVM_NOINLINE bool mem_read1(A64State& s, uint64_t va, unsigned size, uint64_t&
   return pa_read(s, va, size, out);
 }
 
-GPUVM_NOINLINE bool mem_read(A64State& s, uint64_t va, unsigned size, uint64_t& out) {
-  GPUVM_PROF_T0;
-  if (s.sys_mode && size > 1u) {
-    // Accesses may cross a 4 KiB page boundary; handle the two pages
-    // separately so each chunk uses its own translation.
-    unsigned off = (unsigned)(va & 0xFFFULL);
-    if (off + size > 0x1000u) {
-      uint64_t acc = 0;
-      for (unsigned i = 0; i < size; ++i) {
-        uint64_t b = 0;
-        if (!mem_read1(s, va + i, 1, b)) { GPUVM_PROF_TICK(s, prof_mem_cycles); return false; }
-        acc |= (b & 0xFFULL) << (8u * i);
+GPUVM_HD bool mem_read(A64State& s, uint64_t va, unsigned size, uint64_t& out) {
+  if (s.sys_mode) {
+    if (size > 1u && ((unsigned)(va & 0xFFFULL) + size) > 0x1000u)
+      return mem_read1(s, va, size, out);  // crosses 4 KiB page
+    uint64_t pa = va;
+    if (s.sctlr_el1 & 1ULL) {
+      uint32_t dfsc = 0;
+      if (!a64_translate(s, va, false, false, pa, dfsc)) {
+        a64_data_abort(s, va, size, false, dfsc);
+        s.trap = TRAP_EXC_HANDLED;
+        return false;
       }
-      out = acc;
-      GPUVM_PROF_TICK(s, prof_mem_cycles);
-      return true;
     }
+    if (pa_in_ram(s, pa, size)) return pa_read(s, pa, size, out);
+    s.trap = TRAP_MMIO;
+    s.mmio_va = va;
+    s.mmio_pa = pa;
+    s.mmio_size = size;
+    s.mmio_write = 0;
+    s.mmio_val = 0;
+    s.mmio_done = 0;
+    return false;
   }
-  bool r = mem_read1(s, va, size, out);
-  GPUVM_PROF_TICK(s, prof_mem_cycles);
-  return r;
+  return pa_read(s, va, size, out);
 }
 
 GPUVM_NOINLINE bool mem_write1(A64State& s, uint64_t va, unsigned size, uint64_t v) {
@@ -951,21 +973,30 @@ GPUVM_NOINLINE bool mem_write1(A64State& s, uint64_t va, unsigned size, uint64_t
   return pa_write(s, va, size, v);
 }
 
-GPUVM_NOINLINE bool mem_write(A64State& s, uint64_t va, unsigned size, uint64_t v) {
-  GPUVM_PROF_T0;
-  if (s.sys_mode && size > 1u) {
-    unsigned off = (unsigned)(va & 0xFFFULL);
-    if (off + size > 0x1000u) {
-      for (unsigned i = 0; i < size; ++i) {
-        if (!mem_write1(s, va + i, 1, (v >> (8u * i)) & 0xFFULL)) { GPUVM_PROF_TICK(s, prof_mem_cycles); return false; }
+GPUVM_HD bool mem_write(A64State& s, uint64_t va, unsigned size, uint64_t v) {
+  if (s.sys_mode) {
+    if (size > 1u && ((unsigned)(va & 0xFFFULL) + size) > 0x1000u)
+      return mem_write1(s, va, size, v);  // crosses 4 KiB page
+    uint64_t pa = va;
+    if (s.sctlr_el1 & 1ULL) {
+      uint32_t dfsc = 0;
+      if (!a64_translate(s, va, true, false, pa, dfsc)) {
+        a64_data_abort(s, va, size, true, dfsc);
+        s.trap = TRAP_EXC_HANDLED;
+        return false;
       }
-      GPUVM_PROF_TICK(s, prof_mem_cycles);
-      return true;
     }
+    if (pa_in_ram(s, pa, size)) return pa_write(s, pa, size, v);
+    s.trap = TRAP_MMIO;
+    s.mmio_va = va;
+    s.mmio_pa = pa;
+    s.mmio_size = size;
+    s.mmio_write = 1;
+    s.mmio_val = v;
+    s.mmio_done = 0;
+    return false;
   }
-  bool r = mem_write1(s, va, size, v);
-  GPUVM_PROF_TICK(s, prof_mem_cycles);
-  return r;
+  return pa_write(s, va, size, v);
 }
 
 // ---------- registers / flags ----------
