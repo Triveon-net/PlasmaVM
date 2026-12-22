@@ -7,6 +7,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
@@ -39,10 +41,20 @@ func main() {
 	token := envOr("CLUSTER_TOKEN", "gpuvm-dev-token")
 	nodeID := envOr("NODE_ID", hostname())
 	nodeName := envOr("NODE_NAME", nodeID)
+	listenAddr := envOr("NODE_HTTP_ADDR", "127.0.0.1:7444")
 	address := envOr("NODE_ADDRESS", "")
+	if address == "" {
+		host, port, err := net.SplitHostPort(listenAddr)
+		if err == nil {
+			if host == "" || host == "0.0.0.0" || host == "::" {
+				host = hostname()
+			}
+			address = "http://" + net.JoinHostPort(host, port)
+		}
+	}
 	version := "0.1.0-agent"
 
-	interval := 5 * time.Second
+	interval := time.Second
 	if raw := strings.TrimSpace(os.Getenv("HEARTBEAT_INTERVAL")); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d >= time.Second {
 			interval = d
@@ -55,8 +67,21 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("nodeagent starting: node=%s coordinator=%s interval=%s backend=%s bin=%s",
-		nodeID, coordinator, interval, nodeagent.RuntimeConfigFromEnv().Backend, nodeagent.RuntimeConfigFromEnv().Bin)
+	localAPI := &nodeagent.LocalAPI{Runtime: runtime, Token: token}
+	srv := &http.Server{Addr: listenAddr, Handler: localAPI.Handler()}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("local api listen %s failed: %v", listenAddr, err)
+		}
+	}()
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+
+	log.Printf("nodeagent starting: node=%s coordinator=%s interval=%s backend=%s bin=%s local_api=%s address=%s",
+		nodeID, coordinator, interval, nodeagent.RuntimeConfigFromEnv().Backend, nodeagent.RuntimeConfigFromEnv().Bin, listenAddr, address)
 
 	var registered bool
 	var lastSignature string

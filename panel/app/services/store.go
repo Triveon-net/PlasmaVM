@@ -357,19 +357,19 @@ func (s *Store) seedLocked(now time.Time) {
 
 func (s *Store) seedConsoleLocked(vm *model.VM) {
 	lines := []string{
-		"[gpuvm] VM " + vm.ID + " (" + vm.Name + ")",
-		fmt.Sprintf("[gpuvm] pinned to GPU %s - %d vCPUs allocated (1 vCPU = 1 CUDA thread)", vm.GPUID, vm.VCPUs),
-		fmt.Sprintf("[gpuvm] guest RAM: %d MB in host RAM (zero-copy mapped)", vm.MemoryMB),
+		"[gpuvm] VM " + vm.ID + " (" + vm.Name + ")\n",
+		fmt.Sprintf("[gpuvm] pinned to GPU %s - %d vCPUs allocated (1 vCPU = 1 CUDA thread)\n", vm.GPUID, vm.VCPUs),
+		fmt.Sprintf("[gpuvm] guest RAM: %d MB in host RAM (zero-copy mapped)\n", vm.MemoryMB),
 	}
 	if vm.Status == model.VMStatusRunning {
 		lines = append(lines,
-			"[gpuvm] guest running (simulated console - hypervisor core is under construction)",
-			"[    0.000000] Linux version 6.8.0-gpuvm-generic (aarch64)",
-			"[    0.000000] Machine model: GPUVM arm64 virt",
-			"[    0.000000] Virtio blk: root=/dev/vda  virtio-net: vmbr0",
+			"[gpuvm] guest running (simulated console - hypervisor core is under construction)\n",
+			"[    0.000000] Linux version 6.8.0-gpuvm-generic (aarch64)\n",
+			"[    0.000000] Machine model: GPUVM arm64 virt\n",
+			"[    0.000000] Virtio blk: root=/dev/vda  virtio-net: vmbr0\n",
 		)
 	} else {
-		lines = append(lines, "[gpuvm] VM is stopped")
+		lines = append(lines, "[gpuvm] VM is stopped\n")
 	}
 	vm.Console = lines
 }
@@ -506,6 +506,9 @@ func (s *Store) recomputeLocked() {
 		if vm.Status != model.VMStatusRunning {
 			vm.ThroughputMips = 0
 			vm.CPUPercent = 0
+			vm.RAMUsedMB = 0
+			vm.DiskReadBps = 0
+			vm.DiskWriteBps = 0
 		} else if s.demoMode && vm.ThroughputMips <= 0 {
 			// Never synthesise VM metrics in real mode; they must come from the hypervisor.
 			vm.ThroughputMips = float64(vm.VCPUs) * 1.2
@@ -652,11 +655,51 @@ func (s *Store) addEventAtLocked(t time.Time, level, kind, status, message, node
 func (s *Store) appendConsoleLocked(vm *model.VM, t time.Time, lines ...string) {
 	stamp := t.UTC().Format("15:04:05")
 	for _, line := range lines {
-		vm.Console = append(vm.Console, "["+stamp+"] "+line)
+		vm.Console = append(vm.Console, "["+stamp+"] "+line+"\n")
 	}
 	if len(vm.Console) > 120 {
 		vm.Console = vm.Console[len(vm.Console)-120:]
 	}
+}
+
+// VMSnapshot returns a copy of one VM and its node without recomputing the
+// whole cluster (used by the live WebSocket stream).
+func (s *Store) VMSnapshot(id string) (model.VM, model.Node, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	vm, ok := s.vms[id]
+	if !ok {
+		return model.VM{}, model.Node{}, false
+	}
+	var node model.Node
+	if n, ok := s.nodes[vm.NodeID]; ok {
+		node = cloneNode(n)
+	}
+	return cloneVM(vm), node, true
+}
+
+// QueueConsoleInput queues raw serial input for a node agent. It is the
+// fallback path when the node's local API is not directly reachable.
+func (s *Store) QueueConsoleInput(vmID, data string) error {
+	if data == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	vm, ok := s.vms[vmID]
+	if !ok {
+		return opErr(http.StatusNotFound, CodeNotFound, "VM %q not found", vmID)
+	}
+	queue := s.commands[vm.NodeID]
+	if len(queue) > 512 {
+		return opErr(http.StatusTooManyRequests, "queue_full", "node %q command queue is full", vm.NodeID)
+	}
+	s.nextCommandID++
+	queue = append(queue, model.VMCommand{
+		ID: s.nextCommandID, VMID: vmID, Action: "console_input", Input: data,
+	})
+	s.commands[vm.NodeID] = queue
+	return nil
 }
 
 // ---------- Persistence ----------
@@ -1210,6 +1253,15 @@ func (s *Store) HeartbeatNodeFull(id string, hb model.HeartbeatRequest) (model.N
 		}
 		if rep.CPUPercent > 0 {
 			vm.CPUPercent = clamp(rep.CPUPercent, 0, 100)
+		} else if vm.Status != model.VMStatusRunning {
+			vm.CPUPercent = 0
+		}
+		if vm.Status == model.VMStatusRunning {
+			vm.RAMUsedMB = rep.RAMUsedMB
+			vm.DiskReadBytes = rep.DiskReadBytes
+			vm.DiskWriteBytes = rep.DiskWriteBytes
+			vm.DiskReadBps = rep.DiskReadBps
+			vm.DiskWriteBps = rep.DiskWriteBps
 		}
 		if rep.Error != "" {
 			vm.Error = rep.Error
@@ -1235,11 +1287,17 @@ func (s *Store) HeartbeatNodeFull(id string, hb model.HeartbeatRequest) (model.N
 			case model.VMStatusStopped:
 				vm.ThroughputMips = 0
 				vm.CPUPercent = 0
+				vm.RAMUsedMB = 0
+				vm.DiskReadBps = 0
+				vm.DiskWriteBps = 0
 				s.addEventAtLocked(now, model.EventLevelInfo, "vm.stopped", model.EventStatusOK,
 					fmt.Sprintf("VM %q stopped", vm.Name), vm.NodeID, vm.GPUID, vm.ID)
 			case model.VMStatusError:
 				vm.ThroughputMips = 0
 				vm.CPUPercent = 0
+				vm.RAMUsedMB = 0
+				vm.DiskReadBps = 0
+				vm.DiskWriteBps = 0
 				s.addEventAtLocked(now, model.EventLevelError, "vm.error", model.EventStatusFailed,
 					fmt.Sprintf("VM %q failed on %s: %s", vm.Name, id, vm.Error),
 					vm.NodeID, vm.GPUID, vm.ID)

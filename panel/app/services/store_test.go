@@ -635,11 +635,24 @@ func TestRealModeVMRuntimeLifecycle(t *testing.T) {
 	if len(cmds) != 1 || cmds[0].Action != "start" || cmds[0].VMID != vm.ID {
 		t.Fatalf("expected start command, got %+v", cmds)
 	}
+	// Console input falls back to the heartbeat command queue.
+	if err := st.QueueConsoleInput(vm.ID, "ls\n"); err != nil {
+		t.Fatalf("QueueConsoleInput: %v", err)
+	}
+	_, inputCmds, err := st.HeartbeatNodeFull("node-real", model.HeartbeatRequest{})
+	if err != nil {
+		t.Fatalf("HeartbeatNodeFull input: %v", err)
+	}
+	if len(inputCmds) != 1 || inputCmds[0].Action != "console_input" || inputCmds[0].Input != "ls\n" {
+		t.Fatalf("expected console_input command, got %+v", inputCmds)
+	}
 	// The agent reports real telemetry + console from the gpuvm process.
 	_, _, err = st.HeartbeatNodeFull("node-real", model.HeartbeatRequest{
 		VMs: []model.HeartbeatVM{{
 			ID: vm.ID, Status: model.VMStatusRunning, Mips: 3.25, Steps: 123456,
-			PC: "0xffff800008000000", Backend: "cpu",
+			PC: "0xffff800008000000", Backend: "cpu", CPUPercent: 42.5,
+			RAMUsedMB: 310, DiskReadBytes: 4096, DiskWriteBytes: 8192,
+			DiskReadBps: 1024, DiskWriteBps: 2048,
 			Console: []string{"[    0.000000] Booting Linux", "login:"},
 		}},
 	})
@@ -654,6 +667,10 @@ func TestRealModeVMRuntimeLifecycle(t *testing.T) {
 	if got.Status != model.VMStatusRunning || got.ThroughputMips != 3.25 || got.Steps != 123456 ||
 		got.PC != "0xffff800008000000" || got.Backend != "cpu" || len(got.Console) != 2 {
 		t.Fatalf("real VM telemetry/console not stored: %+v", got)
+	}
+	if got.CPUPercent != 42.5 || got.RAMUsedMB != 310 || got.DiskReadBytes != 4096 ||
+		got.DiskWriteBytes != 8192 || got.DiskReadBps != 1024 || got.DiskWriteBps != 2048 {
+		t.Fatalf("real VM live metrics not stored: %+v", got)
 	}
 	if _, err := st.ActionVM(vm.ID, "stop"); err != nil {
 		t.Fatalf("ActionVM stop: %v", err)

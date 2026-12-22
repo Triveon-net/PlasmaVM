@@ -1,7 +1,13 @@
 package nodeagent
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+
+	"github.com/gpuvm/gpuvm/panel/model"
 )
 
 func TestParseNvidiaSmi(t *testing.T) {
@@ -32,6 +38,28 @@ func TestParseNvidiaSmi(t *testing.T) {
 	reg := g1.ToRegisterGPU()
 	if reg.Index != 1 || reg.Cores != 3584 || reg.VramTotalMB != 12288 {
 		t.Fatalf("unexpected register payload: %+v", reg)
+	}
+}
+
+func TestClientHeartbeatUnwrapsDataEnvelope(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/nodes/node-1/heartbeat" {
+			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": model.HeartbeatResponse{
+				Commands: []model.VMCommand{{ID: 7, VMID: "vm-101", Action: "start"}},
+			},
+		})
+	}))
+	defer srv.Close()
+	client := NewClient(srv.URL, "token")
+	resp, err := client.Heartbeat(context.Background(), "node-1", model.HeartbeatRequest{})
+	if err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	if len(resp.Commands) != 1 || resp.Commands[0].Action != "start" || resp.Commands[0].VMID != "vm-101" {
+		t.Fatalf("commands not decoded: %+v", resp.Commands)
 	}
 }
 

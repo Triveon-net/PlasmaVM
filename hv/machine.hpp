@@ -397,6 +397,10 @@ struct Machine {
   int exit_code = 0;
   bool quiet = false;
 
+  // Live virtio-blk traffic counters (bytes moved between guest and disk image).
+  uint64_t disk_read_bytes = 0;
+  uint64_t disk_write_bytes = 0;
+
   // ----- RAM helpers -----
   uint8_t* ram_at(uint64_t pa, uint64_t len) {
     if (!ram || pa < ram_base) return nullptr;
@@ -814,6 +818,7 @@ struct Machine {
         }
         offset += d.len;
         total_written += (uint32_t)got;
+        if (got > 0) disk_read_bytes += (uint64_t)got;
       }
     } else if (type == 1) { // OUT: write guest buffers to disk
       if (v.disk_ro) {
@@ -826,6 +831,7 @@ struct Machine {
           ssize_t put = ::pwrite(v.disk_fd, ram_at(d.addr, d.len), d.len, (off_t)offset);
           if (put != (ssize_t)d.len) { status_val = 1; break; }
           offset += d.len;
+          disk_write_bytes += (uint64_t)put;
         }
       }
     } else if (type == 4) { // FLUSH

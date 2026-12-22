@@ -92,9 +92,15 @@ for unit in \
   lxd-agent.service open-vm-tools.service pollinate.service \
   update-notifier-download.service update-notifier-download.timer \
   esm-cache.service apt-daily.service apt-daily.timer \
-  apt-daily-upgrade.service apt-daily-upgrade.timer unattended-upgrades.service \
-  serial-getty@ttyAMA0.service; do
+  apt-daily-upgrade.service apt-daily-upgrade.timer unattended-upgrades.service; do
   ln -sf /dev/null "$R/etc/systemd/system/$unit"
 done
+
+# Interactive serial console on the PL011 UART (ttyAMA0). This is the guest
+# console exposed by the web panel (WebSocket terminal).
+rm -f "$R/etc/systemd/system/serial-getty@ttyAMA0.service"
+mkdir -p "$R/etc/systemd/system/getty.target.wants"
+ln -sf /lib/systemd/system/serial-getty@.service \
+  "$R/etc/systemd/system/getty.target.wants/serial-getty@ttyAMA0.service"
 
 echo "rootfs postinstall applied to $R"

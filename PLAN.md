@@ -616,6 +616,20 @@ GPU-System-Mode zero-copy ~0.72 MIPS; GPU-User-Mode ~2.0 MIPS).
 Die Control Plane ist an den echten Node-Agent/VM-Runtime angedockt (keine Fake-Werte im
 Echtbetrieb).
 
+Der Node-Agent startet standardmäßig das GPU-Backend (`GPUVM_BACKEND=gpu`, `gpu/gpuvm-sys`):
+Guest-vCPUs laufen als CUDA-Thread, Guest-RAM bleibt gepinnter Host-RAM (zero-copy); die
+CPU-Referenz (`hv/hv`) ist nur expliziter Debug-Fallback. Der GPU-Runner wartet mit
+`cudaStreamSynchronize` unter `cudaDeviceScheduleBlockingSync`, damit der Host-Prozess nicht
+spinnt (gemessen: GPU ~97 %, Host-CPU ~4–13 %, `nvidia-smi` listet `gpuvm-sys`, ~0,78 MIPS).
+
+Panel-Live-Zugriff ist umgesetzt: Die VM-Konsole ist ein interaktives WebSocket-Terminal
+(echte PL011-/UART-Ausgabe und Tastatureingabe über `stdin` → `uart_inject`, VT100/ANSI-Auswertung,
+serial-getty auf `ttyAMA0` im Rootfs aktiviert). Pro VM wird per WebSocket (250 ms) live
+Host-CPU-Last des VM-Prozesses, RAM (Host-RSS), Disk-I/O (virtio-blk-Zähler + `/proc/<pid>`/Telemetrie),
+MIPS, Steps und PC gestreamt; Quelle ist die lokale Node-Agent-API mit Fallback auf die
+Heartbeat-Daten. Ein pixelbasiertes noVNC (Grafik-Framebuffer statt Textkonsole) würde einen
+separaten `virtio-gpu`-/Framebuffer-/VNC-Stack erfordern und bleibt optionaler späterer Ausbau.
+
 Nächste Schritte: persistent CUDA-Kernel + Control-Block/Doorbell, Page-Cache/Decoded-Block-Cache,
 Restliche ISA-Abdeckung/RISU-Fuzzing, Hardware-nahe Beschleunigung der MMU/Traps und breitere
 Distro-/Lasttests auf der GPU.*

@@ -1,8 +1,9 @@
 package nodeagent
 
 import (
-	"bufio"
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,7 +38,10 @@ func getEnv(key, fallback string) string {
 
 // RuntimeConfigFromEnv reads the hypervisor runtime configuration from env.
 func RuntimeConfigFromEnv() RuntimeConfig {
-	backend := strings.ToLower(getEnv("GPUVM_BACKEND", "cpu"))
+	// GPU is the production execution path: guest vCPUs are CUDA threads and
+	// guest RAM stays in host RAM. The CPU interpreter is an explicit
+	// development/reference fallback only (GPUVM_BACKEND=cpu).
+	backend := strings.ToLower(getEnv("GPUVM_BACKEND", "gpu"))
 	bin := strings.TrimSpace(os.Getenv("GPUVM_BIN"))
 	if bin == "" {
 		if backend == "gpu" {
@@ -59,10 +63,13 @@ func RuntimeConfigFromEnv() RuntimeConfig {
 	}
 }
 
+const consoleBufferLimit = 512 * 1024
+
 type vmProcess struct {
 	id            string
 	spec          model.VMCommand
 	cmd           *exec.Cmd
+	stdin         io.WriteCloser
 	running       bool
 	restartOnExit bool
 	status        string
@@ -70,8 +77,29 @@ type vmProcess struct {
 	mips          float64
 	steps         uint64
 	pc            string
-	console       []string
 	stderrTail    []string
+
+	// Raw serial console ring buffer. consoleTotal counts all bytes ever
+	// produced since the current process started; the buffer holds the tail so
+	// both heartbeat reports and the live WebSocket can read at their own offset.
+	consoleBuf     []byte
+	consoleTotal   uint64
+	reportedOffset uint64
+
+	// Live process metrics sampled from /proc/<pid>.
+	cpuPercent     float64
+	ramUsedMB      int
+	diskReadBytes  uint64
+	diskWriteBytes uint64
+	diskReadBps    float64
+	diskWriteBps   float64
+	lastCPUTicks   uint64
+	lastCPUSample  time.Time
+	haveCPUSample  bool
+	lastDiskRead   uint64
+	lastDiskWrite  uint64
+	lastDiskSample time.Time
+	haveDiskSample bool
 }
 
 // Runtime supervises real gpuvm VM processes on one node.
@@ -125,6 +153,15 @@ func gpuIndexFromID(id string) int {
 func (r *Runtime) Handle(cmd model.VMCommand) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if cmd.Action == "console_input" {
+		p := r.procs[cmd.VMID]
+		if p != nil && p.running && p.stdin != nil && cmd.Input != "" {
+			if _, err := io.WriteString(p.stdin, cmd.Input); err != nil {
+				p.errMsg = fmt.Sprintf("console input: %v", err)
+			}
+		}
+		return
+	}
 	p := r.getOrCreateLocked(cmd.VMID, cmd)
 	switch cmd.Action {
 	case "start":
@@ -162,6 +199,26 @@ func (r *Runtime) Handle(cmd model.VMCommand) {
 		p.status = model.VMStatusError
 		p.errMsg = fmt.Sprintf("unknown action %q", cmd.Action)
 	}
+}
+
+// WriteConsole writes raw serial input to a running VM's PL011 RX path.
+func (r *Runtime) WriteConsole(id, data string) error {
+	if data == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.procs[id]
+	if !ok {
+		return fmt.Errorf("VM %q is not managed on this node", id)
+	}
+	if !p.running || p.stdin == nil {
+		return fmt.Errorf("VM %q is not running", id)
+	}
+	if _, err := io.WriteString(p.stdin, data); err != nil {
+		return fmt.Errorf("write console input: %w", err)
+	}
+	return nil
 }
 
 func (r *Runtime) startLocked(p *vmProcess) {
@@ -216,6 +273,12 @@ func (r *Runtime) startLocked(p *vmProcess) {
 		env = append(env, "CUDA_VISIBLE_DEVICES="+strconv.Itoa(gpuIndexFromID(p.spec.GPUID)))
 	}
 	c.Env = env
+	stdin, err := c.StdinPipe()
+	if err != nil {
+		p.status = model.VMStatusError
+		p.errMsg = fmt.Sprintf("stdin pipe: %v", err)
+		return
+	}
 	stdout, err := c.StdoutPipe()
 	if err != nil {
 		p.status = model.VMStatusError
@@ -234,63 +297,135 @@ func (r *Runtime) startLocked(p *vmProcess) {
 		return
 	}
 	p.cmd = c
+	p.stdin = stdin
 	p.running = true
 	p.status = model.VMStatusRunning
 	p.mips = 0
 	p.pc = ""
 	p.stderrTail = nil
+	p.consoleBuf = nil
+	p.consoleTotal = 0
+	p.reportedOffset = 0
+	p.cpuPercent = 0
+	p.ramUsedMB = 0
+	p.diskReadBytes = 0
+	p.diskWriteBytes = 0
+	p.diskReadBps = 0
+	p.diskWriteBps = 0
+	p.haveCPUSample = false
+	p.haveDiskSample = false
 	go r.readConsole(p, stdout)
 	go r.readTelemetry(p, stderr)
 	go r.waitProcess(p, c)
 }
 
-func (r *Runtime) readConsole(p *vmProcess, pipe interface{ Read([]byte) (int, error) }) {
-	sc := bufio.NewScanner(pipe)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.TrimRight(sc.Text(), "\r")
-		if line == "" {
-			continue
+func (r *Runtime) readConsole(p *vmProcess, pipe io.Reader) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := pipe.Read(buf)
+		if n > 0 {
+			chunk := string(buf[:n])
+			r.mu.Lock()
+			p.consoleBuf = append(p.consoleBuf, chunk...)
+			p.consoleTotal += uint64(len(chunk))
+			if len(p.consoleBuf) > consoleBufferLimit {
+				trim := len(p.consoleBuf) - consoleBufferLimit/2
+				p.consoleBuf = append([]byte(nil), p.consoleBuf[trim:]...)
+			}
+			r.mu.Unlock()
 		}
-		r.mu.Lock()
-		if len(p.console) < 500 {
-			p.console = append(p.console, line)
+		if err != nil {
+			return
 		}
-		r.mu.Unlock()
 	}
 }
 
-func (r *Runtime) readTelemetry(p *vmProcess, pipe interface{ Read([]byte) (int, error) }) {
-	sc := bufio.NewScanner(pipe)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.TrimRight(sc.Text(), "\r")
-		if line == "" {
-			continue
-		}
-		r.mu.Lock()
-		p.stderrTail = append(p.stderrTail, line)
-		if len(p.stderrTail) > 20 {
-			p.stderrTail = p.stderrTail[len(p.stderrTail)-20:]
-		}
-		if strings.Contains(line, " telemetry ") {
-			kv := parseKeyValues(line)
-			if v, ok := kv["steps"]; ok {
-				if n, err := strconv.ParseUint(v, 10, 64); err == nil {
-					p.steps = n
+func (r *Runtime) readTelemetry(p *vmProcess, pipe io.Reader) {
+	buf := make([]byte, 0, 4096)
+	tmp := make([]byte, 4096)
+	for {
+		n, err := pipe.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			for {
+				idx := bytes.IndexByte(buf, '\n')
+				if idx < 0 {
+					break
+				}
+				line := strings.TrimRight(string(buf[:idx]), "\r")
+				buf = buf[idx+1:]
+				if line != "" {
+					r.handleTelemetryLine(p, line)
 				}
 			}
-			if v, ok := kv["mips"]; ok {
-				if f, err := strconv.ParseFloat(v, 64); err == nil {
-					p.mips = f
-				}
-			}
-			if v, ok := kv["pc"]; ok {
-				p.pc = v
+			if len(buf) > 64*1024 {
+				buf = buf[len(buf)-64*1024:]
 			}
 		}
-		r.mu.Unlock()
+		if err != nil {
+			return
+		}
 	}
+}
+
+func (r *Runtime) handleTelemetryLine(p *vmProcess, line string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p.stderrTail = append(p.stderrTail, line)
+	if len(p.stderrTail) > 20 {
+		p.stderrTail = p.stderrTail[len(p.stderrTail)-20:]
+	}
+	if !strings.Contains(line, " telemetry ") {
+		return
+	}
+	kv := parseKeyValues(line)
+	if v, ok := kv["steps"]; ok {
+		if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+			p.steps = n
+		}
+	}
+	if v, ok := kv["mips"]; ok {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			p.mips = f
+		}
+	}
+	if v, ok := kv["pc"]; ok {
+		p.pc = v
+	}
+	readBytes, readOK := parseUintField(kv["disk_read"])
+	writeBytes, writeOK := parseUintField(kv["disk_write"])
+	if readOK || writeOK {
+		now := time.Now()
+		if p.haveDiskSample {
+			dt := now.Sub(p.lastDiskSample).Seconds()
+			if dt > 0.05 {
+				if readOK && readBytes >= p.lastDiskRead {
+					p.diskReadBps = float64(readBytes-p.lastDiskRead) / dt
+				}
+				if writeOK && writeBytes >= p.lastDiskWrite {
+					p.diskWriteBps = float64(writeBytes-p.lastDiskWrite) / dt
+				}
+			}
+		}
+		if readOK {
+			p.diskReadBytes = readBytes
+			p.lastDiskRead = readBytes
+		}
+		if writeOK {
+			p.diskWriteBytes = writeBytes
+			p.lastDiskWrite = writeBytes
+		}
+		p.lastDiskSample = now
+		p.haveDiskSample = true
+	}
+}
+
+func parseUintField(v string) (uint64, bool) {
+	if v == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(v, 10, 64)
+	return n, err == nil
 }
 
 func (r *Runtime) waitProcess(p *vmProcess, c *exec.Cmd) {
@@ -301,7 +436,12 @@ func (r *Runtime) waitProcess(p *vmProcess, c *exec.Cmd) {
 		return
 	}
 	p.cmd = nil
+	p.stdin = nil
 	p.running = false
+	p.cpuPercent = 0
+	p.ramUsedMB = 0
+	p.diskReadBps = 0
+	p.diskWriteBps = 0
 	if p.restartOnExit {
 		p.restartOnExit = false
 		p.status = model.VMStatusStarting
@@ -337,35 +477,159 @@ func parseKeyValues(line string) map[string]string {
 	return out
 }
 
-// Reports returns the real state/telemetry and new console lines for every VM
+// ---------- live process metrics (/proc/<pid>) ----------
+
+func parseProcStatTicks(raw string) (uint64, bool) {
+	idx := strings.LastIndexByte(raw, ')')
+	if idx < 0 || idx+1 >= len(raw) {
+		return 0, false
+	}
+	fields := strings.Fields(raw[idx+1:])
+	if len(fields) < 13 {
+		return 0, false
+	}
+	utime, err1 := strconv.ParseUint(fields[11], 10, 64)
+	stime, err2 := strconv.ParseUint(fields[12], 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, false
+	}
+	return utime + stime, true
+}
+
+func parseVmRSSMB(status string) (int, bool) {
+	for _, line := range strings.Split(status, "\n") {
+		if !strings.HasPrefix(line, "VmRSS:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return 0, false
+		}
+		kb, err := strconv.Atoi(fields[1])
+		if err != nil {
+			return 0, false
+		}
+		return kb / 1024, true
+	}
+	return 0, false
+}
+
+func readProcessMetrics(pid int) (ticks uint64, ticksOK bool, rssMB int, rssOK bool) {
+	if pid <= 0 {
+		return 0, false, 0, false
+	}
+	if raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+		ticks, ticksOK = parseProcStatTicks(string(raw))
+	}
+	if raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)); err == nil {
+		rssMB, rssOK = parseVmRSSMB(string(raw))
+	}
+	return ticks, ticksOK, rssMB, rssOK
+}
+
+func (r *Runtime) sampleLocked(p *vmProcess, now time.Time) {
+	if !p.running || p.cmd == nil || p.cmd.Process == nil {
+		p.cpuPercent = 0
+		p.ramUsedMB = 0
+		return
+	}
+	ticks, ticksOK, rssMB, rssOK := readProcessMetrics(p.cmd.Process.Pid)
+	if rssOK {
+		p.ramUsedMB = rssMB
+	}
+	if ticksOK {
+		if p.haveCPUSample {
+			dt := now.Sub(p.lastCPUSample).Seconds()
+			if dt >= 0.2 && ticks >= p.lastCPUTicks {
+				// USER_HZ is 100 on Linux x86_64/arm64: 100% = one full core.
+				pct := float64(ticks-p.lastCPUTicks) / 100.0 / dt * 100.0
+				if pct < 0 {
+					pct = 0
+				}
+				if pct > 100 {
+					pct = 100
+				}
+				p.cpuPercent = pct
+				p.lastCPUTicks = ticks
+				p.lastCPUSample = now
+			}
+		} else {
+			p.lastCPUTicks = ticks
+			p.lastCPUSample = now
+			p.haveCPUSample = true
+		}
+	}
+}
+
+func (p *vmProcess) reportStatus() string {
+	status := p.status
+	if status == model.VMStatusStopping {
+		status = model.VMStatusRunning // still shutting down; report running until exit
+	}
+	if status == model.VMStatusStarting && p.running {
+		status = model.VMStatusRunning
+	}
+	return status
+}
+
+func (r *Runtime) reportLocked(p *vmProcess, now time.Time) model.HeartbeatVM {
+	r.sampleLocked(p, now)
+	rep := model.HeartbeatVM{
+		ID:             p.id,
+		Status:         p.reportStatus(),
+		Mips:           p.mips,
+		Steps:          p.steps,
+		PC:             p.pc,
+		CPUPercent:     p.cpuPercent,
+		RAMUsedMB:      p.ramUsedMB,
+		DiskReadBytes:  p.diskReadBytes,
+		DiskWriteBytes: p.diskWriteBytes,
+		DiskReadBps:    p.diskReadBps,
+		DiskWriteBps:   p.diskWriteBps,
+		Backend:        r.cfg.Backend,
+		Error:          p.errMsg,
+	}
+	return rep
+}
+
+func (p *vmProcess) consoleSinceLocked(offset uint64) (string, uint64, bool) {
+	start := p.consoleTotal - uint64(len(p.consoleBuf))
+	if offset < start || offset > p.consoleTotal {
+		return string(p.consoleBuf), p.consoleTotal, true
+	}
+	rel := offset - start
+	return string(p.consoleBuf[rel:]), p.consoleTotal, false
+}
+
+// Snapshot returns the live state and incremental raw console for one VM,
+// without consuming the heartbeat's console offset.
+func (r *Runtime) Snapshot(id string, offset uint64) (model.VMConsoleSnapshot, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.procs[id]
+	if !ok {
+		return model.VMConsoleSnapshot{}, false
+	}
+	now := time.Now()
+	rep := r.reportLocked(p, now)
+	data, next, reset := p.consoleSinceLocked(offset)
+	return model.VMConsoleSnapshot{VM: rep, Console: data, NextOffset: next, Reset: reset}, true
+}
+
+// Reports returns the real state/telemetry and new console chunks for every VM
 // process managed on this node.
 func (r *Runtime) Reports() []model.HeartbeatVM {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := time.Now()
 	out := make([]model.HeartbeatVM, 0, len(r.procs))
 	for _, p := range r.procs {
-		status := p.status
-		if status == model.VMStatusStopping {
-			status = model.VMStatusRunning // still shutting down; report running until exit
+		rep := r.reportLocked(p, now)
+		data, next, _ := p.consoleSinceLocked(p.reportedOffset)
+		p.reportedOffset = next
+		if data != "" {
+			rep.Console = []string{data}
 		}
-		if status == model.VMStatusStarting && p.running {
-			status = model.VMStatusRunning
-		}
-		rep := model.HeartbeatVM{
-			ID:      p.id,
-			Status:  status,
-			Mips:    p.mips,
-			Steps:   p.steps,
-			PC:      p.pc,
-			Backend: r.cfg.Backend,
-			Error:   p.errMsg,
-		}
-		if p.running {
-			rep.Console = append(rep.Console, p.console...)
-		} else if len(p.console) > 0 {
-			rep.Console = append(rep.Console, p.console...)
-		}
-		p.console = p.console[:0]
 		out = append(out, rep)
 	}
 	return out
@@ -381,6 +645,3 @@ func (r *Runtime) Shutdown() {
 		}
 	}
 }
-
-// ensure time import used for future telemetry aging (keep compile deterministic)
-var _ = time.Second

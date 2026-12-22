@@ -6,13 +6,17 @@ clusterfähige Control Plane mit Dark-Mode-Webpanel (Go/Goravel + Vanilla HTML/C
 Nodes, mehrere GPUs pro Host und VMs überwacht und steuert.
 
 > Status: Der Hypervisor-Kern (Phasen 0–5) ist als Prototyp lauffähig. Ein gemeinsamer
-> AArch64-Interpreter (`shared/a64_isa.hpp`) läuft als CPU-Referenz und als CUDA-Kernel auf
-> der GPU. System-Modus (EL0/EL1, Exceptions, MMU/TLB, GICv2, Arch-Timer, PL011, PSCI,
+> AArch64-Interpreter (`shared/a64_isa.hpp`) läuft standardmäßig als **CUDA-Kernel auf der
+> GPU** (`gpu/gpuvm-sys`, Guest-RAM bleibt gepinnter Host-RAM, zero-copy). Der CPU-Runner
+> (`hv/hv`) ist nur noch die explizite Entwicklungs-/Debug-Referenz (`GPUVM_BACKEND=cpu`).
+> System-Modus (EL0/EL1, Exceptions, MMU/TLB, GICv2, Arch-Timer, PL011, PSCI,
 > virtio-blk/rng/net, DTB, libslirp-Netzwerk) bootet eine echte **Ubuntu 22.04.5 arm64**-Rootfs
 > auf virtio-blk bis `multi-user.target`: DHCP, DNS, HTTP, SSH-Hostforwarding, `systemd`
 > (`networkd`/`resolved`/`timesyncd`/`sshd`) und Python funktionieren; `systemctl --failed`
-> ist leer. ISA-Differentialtests (12 Programme inkl. FP/NEON/System) laufen byte-genau gegen
-> QEMU auf CPU und GPU — Details/Messwerte in [`docs/findings.md`](docs/findings.md).
+> ist leer. Dieser komplette Ubuntu-Boot wurde auf dem CPU-Referenz-Runner verifiziert; auf
+> der RTX 2060 läuft derselbe Guest als CUDA-Thread (~0,7 MIPS) und der GPU-Prozess ist in
+> `nvidia-smi` sichtbar. ISA-Differentialtests (12 Programme inkl. FP/NEON/System) laufen
+> byte-genau gegen QEMU auf CPU und GPU — Details/Messwerte in [`docs/findings.md`](docs/findings.md).
 > Das Webpanel, die Cluster-API, der Scheduler mit den harten Single-GPU-Regeln und der echte
 > Node-Agent (`nvidia-smi` + Hypervisor-Runtime) sind lauffähig; Demo-Daten sind strikt opt-in.
 
@@ -52,12 +56,12 @@ Wichtige Env-Variablen:
 
 Im Echtbetrieb (`PANEL_DEMO_MODE=false`, Default) zeigt das Panel **ausschließlich echte
 Werte**: GPU-Inventar und -Metriken kommen vom Node-Agent (`nvidia-smi`/NVML), Heartbeats und
-Offline-Erkennung sind real, VM-/Guest-Telemetrie kommt später aus dem Hypervisor-Control-Block.
-Solange der Runtime nicht angeschlossen ist, gibt es keine Fake-VMs/Transitions: VM-Lifecycle-
-Endpunkte liefern `501 runtime_not_connected`, `/api/nodes/simulate` liefert `403`.
-Seeds, Jitter-Metriken, Fake-Konsolen und simulierte Nodes existieren **nur** bei explizitem
-`PANEL_DEMO_MODE=true` (eigenes State-File, klar als „Demo-Daten“ gebrandet; Test
-`TestRealModeHasNoFakeData` erzwingt die Trennung).
+Offline-Erkennung sind real, VM-/Guest-Telemetrie (MIPS, Steps, PC, Disk-I/O, Host-CPU, RSS,
+Roh-Konsole) kommen aus dem laufenden Hypervisor-Prozess des Node-Agents. Ohne Node-Agent
+bleibt der Cluster leer; `/api/nodes/simulate` liefert `403`. Seeds, Jitter-Metriken,
+Fake-Konsolen und simulierte Nodes existieren **nur** bei explizitem `PANEL_DEMO_MODE=true`
+(eigenes State-File, klar als „Demo-Daten“ gebrandet; Test `TestRealModeHasNoFakeData`
+erzwingt die Trennung).
 
 ## Hypervisor-Kern (Phasen 0–5)
 
@@ -101,7 +105,13 @@ ROOTFS_DIR=/tmp/rootfs \
 BUSYBOX_BIN=/tmp/busybox-arm64/bin/busybox \
 OUT=/tmp/gv-initrd.cpio.gz ./scripts/build_guest_initrd.sh
 
-# Booten (CPU-Referenz, 512 MiB RAM, slirp-Netz, SSH auf Host-Port 2222):
+# Booten auf der GPU (CUDA-Thread, zero-copy Host-RAM, 512 MiB RAM, slirp-Netz):
+./gpu/gpuvm-sys --kernel /tmp/vmlinuz.raw --initrd /tmp/gv-initrd.cpio.gz \
+  --disk /tmp/gpuvm-root.ext4 \
+  --bootargs "console=ttyAMA0,115200 loglevel=4 root=/dev/vda rw rootwait panic=-1" \
+  --ram-mb 512 --net --hostfwd tcp:2222:10.0.2.15:22 --rng
+
+# Nur zur schnellen Fehlersuche (CPU-Referenz, explizit):
 ./hv/hv --kernel /tmp/vmlinuz.raw --initrd /tmp/gv-initrd.cpio.gz \
   --disk /tmp/gpuvm-root.ext4 \
   --bootargs "console=ttyAMA0,115200 loglevel=4 root=/dev/vda rw rootwait panic=-1" \
@@ -109,6 +119,11 @@ OUT=/tmp/gv-initrd.cpio.gz ./scripts/build_guest_initrd.sh
 
 ssh -i /tmp/gpuvm_sshkey -p 2222 root@127.0.0.1
 ```
+
+Hinweis: Der GPU-System-Runner ist mit ~0,7 MIPS rund 15–20× langsamer als die CPU-Referenz
+(ein CUDA-Thread = eine Warp-Lane); ein vollständiger Ubuntu-Boot dauert dort entsprechend
+lange. Der GPU-Prozess ist währenddessen in `nvidia-smi` sichtbar und der Host-Prozess selbst
+verbraucht nur wenig CPU (Slice-Orchestrierung, Devices/slirp).
 
 Optionen: `--max-steps 0` (unbegrenzt), `--no-uart` (kein Live-UART auf stdout),
 `--uart-log FILE`, `--hostfwd tcp|udp:hostport:guestip:guestport`, `--rng`.
@@ -138,25 +153,39 @@ beim Coordinator und sendet Heartbeats inkl. GPU-Metriken:
 ```bash
 cd panel
 go build -o /tmp/gpuvm-nodeagent ./cmd/nodeagent
+cd ..
+make gpu-sys   # baut gpu/gpuvm-sys (CUDA, Default-Backend)
 
+GPUVM_KERNEL=/path/to/Image \
+GPUVM_INITRD=/path/to/initrd.cpio.gz \
+GPUVM_IMAGES_DIR=/var/lib/gpuvm/images \
+GPUVM_BOOTARGS="console=ttyAMA0,115200 loglevel=4 root=/dev/vda rw rootwait panic=-1" \
 COORDINATOR_URL=http://<coordinator>:3000 \
 CLUSTER_TOKEN=$CLUSTER_TOKEN \
 NODE_ID=node-4 NODE_NAME=gpu-node-04 \
 /tmp/gpuvm-nodeagent
 ```
 
+`GPUVM_BACKEND` ist standardmäßig `gpu` (guest vCPUs laufen als CUDA-Threads); `cpu` ist nur
+für Debug/Referenz gedacht.
+
 Ohne Heartbeat (> 15 s) markiert der Coordinator die Node automatisch als offline.
 Im Echtbetrieb startet der Node-Agent echte Hypervisor-Prozesse (`hv/hv` bzw.
 `gpu/gpuvm-sys`) für VM-Kommandos aus der Control Plane und meldet deren echte Telemetrie
-(Steps/MIPS/PC/Console) zurück. Relevante Env-Variablen:
+(Steps/MIPS/PC/Disk-I/O/Console) zurück. Zusätzlich misst er pro VM-Prozess echte
+Host-Metriken aus `/proc/<pid>` (CPU-Auslastung eines Cores, RSS-RAM) und betreibt eine
+lokale Console-/Metrik-API für das Live-WebSocket des Panels. Relevante Env-Variablen:
 
 | Variable | Bedeutung |
 |---|---|
-| `GPUVM_BACKEND` | `cpu` (Default) oder `gpu` |
+| `GPUVM_BACKEND` | `gpu` (Default, CUDA-Runner) oder `cpu` (nur Entwicklungs-Referenz) |
 | `GPUVM_BIN` | Pfad zu `hv/hv` bzw. `gpu/gpuvm-sys` |
 | `GPUVM_KERNEL`, `GPUVM_INITRD` | Kernel-`Image` / Initramfs |
 | `GPUVM_IMAGES_DIR` | Verzeichnis für Disk-Images (`<vm-id>.img`) |
 | `GPUVM_BOOTARGS`, `GPUVM_EXTRA_ARGS`, `GPUVM_NET`, `GPUVM_RNG` | Boot-/Device-Optionen |
+| `NODE_HTTP_ADDR` | Lokale Node-Agent-API (Default `127.0.0.1:7444`) |
+| `NODE_ADDRESS` | Vom Coordinator erreichbare Adresse der Node-API (Default aus `NODE_HTTP_ADDR` abgeleitet) |
+| `HEARTBEAT_INTERVAL` | Heartbeat-Intervall (Default `1s`) |
 
 Im Panel unter **Nodes & Cluster** lassen sich alternativ simulierte Nodes mit 1–8 GPUs
 hinzufügen (nur bei `PANEL_DEMO_MODE=true`).
@@ -169,7 +198,16 @@ hinzufügen (nur bei `PANEL_DEMO_MODE=true`).
   Hypervisor-Telemetrie; Demo nur im Demo-Modus), GPU-Karten, VM-Tabelle, Live-Sparkline, Event-Feed.
 - **Node-Ansicht:** GPU-Inventar (Modell, PCI, SMs, Cores, VRAM, Temp/Power/Util), VMs, Aktionen.
 - **VM-Ansicht:** Status, GPU-Pinning, vCPU/RAM/VRAM/Disk, Start/Stop/Reboot/Kill,
-  Bearbeiten/Löschen, Live-UART-Konsole (echte Hypervisor-Ausgabe im Echtbetrieb), VM-Events.
+  Bearbeiten/Löschen, VM-Events, **interaktive Konsole** und **Live-Metriken per WebSocket**.
+  - Die Konsole ist die echte serielle Linux-Konsole des Gasts (PL011 `ttyAMA0`, Login-Getty
+    im Rootfs aktiviert). Das Panel streamt sie als WebSocket-Terminal mit Tastatureingabe,
+    VT100/ANSI-Auswertung, Copy/Paste und Reconnect. Ein pixelbasiertes noVNC würde zusätzlich
+    einen Grafik-Stack (`virtio-gpu` + Framebuffer + VNC-Server) im Hypervisor benötigen und
+    ist nicht Teil dieses Stands.
+  - Live pro WebSocket (250 ms Push): vCPU-/Host-CPU-Last des VM-Prozesses, RAM-Auslastung
+    (Host-RSS vs. zugewiesenes Guest-RAM), Disk-I/O (virtio-blk Lesen/Schreiben in Bytes/s),
+    Throughput (MIPS), Steps und PC, inkl. Live-Chart. Die Daten kommen direkt aus der
+    Node-Agent-API; fällt sie aus, wird auf die Heartbeat-Daten des Coordinators zurückgefallen.
 - **Cluster-Ansicht:** Node-Liste, Registrierungs-API (curl-Beispiel), Placement-Invarianten.
 - **Events & Tasks:** Filterbare Historie aller Aktionen/Scheduler-Entscheidungen.
 - **Auth:** signiertes Session-Cookie (HMAC-SHA256, HttpOnly, SameSite=Lax), Rollen
@@ -190,6 +228,7 @@ Node-Agent-Endpunkte nutzen `X-Cluster-Token`.
 | `GET/POST` | `/api/vms` | VMs listen / erstellen (validiert gegen §4.8) |
 | `GET/PUT/DELETE` | `/api/vms/{id}` | VM lesen / ändern / löschen |
 | `POST` | `/api/vms/{id}/action` | `{action: start\|stop\|reboot\|kill}` |
+| `GET` (WS) | `/api/vms/{id}/ws` | Live-Stream: VM-Metriken + rohe Seriell-Konsole, bidirektional (Tastatureingabe) |
 | `POST` | `/api/nodes/simulate` | Simulierte Node mit 1–8 GPUs anlegen |
 | `DELETE` | `/api/nodes/{id}` | Node entfernen (nur ohne VMs) |
 | `GET` | `/api/events` | Event-/Task-Log |
@@ -214,8 +253,9 @@ BASE_URL=http://127.0.0.1:3000 ./scripts/smoke.sh
 
 Abgedeckt: Placement-Invarianten (Single-GPU, Cores-Cap, Overcommit, Offline-Nodes),
 VM-Lifecycle, Multi-GPU-Hosts, Node-Register/Heartbeat/Offline-Erkennung, Persistenz-Roundtrip,
-Auth-Tokens, `nvidia-smi`-Parser sowie `TestRealModeHasNoFakeData` (echter Modus startet leer,
-keine synthetischen Metriken, Demo-State wird nie geladen).
+Auth-Tokens, `nvidia-smi`-Parser, Prozess-Metriken (`/proc/<pid>`), Console-Input/Snapshot-
+Offsets im Node-Agent, Heartbeat-Command-Envelope sowie `TestRealModeHasNoFakeData` (echter
+Modus startet leer, keine synthetischen Metriken, Demo-State wird nie geladen).
 
 ## Projektstruktur
 

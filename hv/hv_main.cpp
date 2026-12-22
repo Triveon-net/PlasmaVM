@@ -123,10 +123,12 @@ int main(int argc, char** argv) {
         double dt = (double)(now - lastTelemetryNs) / 1e9;
         double mips = dt > 0 ? ((double)(steps - lastTelemetrySteps) / dt) / 1e6 : 0.0;
         fprintf(stderr,
-                "hv: telemetry steps=%llu mips=%.2f pc=0x%llx el=%u exc=%llu undef=%llu uart=%zu\n",
+                "hv: telemetry steps=%llu mips=%.2f pc=0x%llx el=%u exc=%llu undef=%llu uart=%zu "
+                "disk_read=%llu disk_write=%llu\n",
                 (unsigned long long)steps, mips, (unsigned long long)s.pc, s.el,
                 (unsigned long long)s.exc_count, (unsigned long long)s.undef_count,
-                m.uart.log.size());
+                m.uart.log.size(), (unsigned long long)m.disk_read_bytes,
+                (unsigned long long)m.disk_write_bytes);
         lastTelemetryNs = now;
         lastTelemetrySteps = steps;
       }

@@ -188,6 +188,14 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		return fmt.Errorf("coordinator returned %s: %s", resp.Status, strings.TrimSpace(string(raw)))
 	}
 	if out != nil && len(raw) > 0 {
+		// Coordinator API responses are wrapped as {"data": ...}; unwrap the
+		// envelope before decoding into the caller's type.
+		var envelope struct {
+			Data json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &envelope); err == nil && len(envelope.Data) > 0 {
+			raw = envelope.Data
+		}
 		if err := json.Unmarshal(raw, out); err != nil {
 			return err
 		}

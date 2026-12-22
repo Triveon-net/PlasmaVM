@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <poll.h>
 #include <string>
 #include <vector>
 
@@ -123,6 +124,9 @@ int main(int argc, char** argv) {
   }
   if (opt.maxSteps == 0) opt.maxSteps = ~0ULL; // 0 = unlimited
 
+  // Blocking sync avoids busy-spinning the host CPU while a GPU slice runs.
+  CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync));
+
   // Canonical guest RAM: pinned, device-mapped host RAM (zero-copy / UVA).
   uint8_t* hostRam = nullptr;
   CUDA_CHECK(cudaHostAlloc((void**)&hostRam, (size_t)opt.ramSize, cudaHostAllocMapped));
@@ -143,13 +147,35 @@ int main(int argc, char** argv) {
 
   uint64_t totalSteps = 0;
   bool stop = false;
+  bool stdinOpen = true;
   double kernelMs = 0.0;
   auto wallStart = std::chrono::steady_clock::now();
   auto lastTelemetry = wallStart;
   uint64_t lastTelemetrySteps = 0;
+  cudaEvent_t evStart, evStop;
+  CUDA_CHECK(cudaEventCreate(&evStart));
+  CUDA_CHECK(cudaEventCreate(&evStop));
   vm.tick_events(0);
 
   while (!stop && !vm.m.power_off && !vm.m.reset_requested && totalSteps < opt.maxSteps) {
+    // Host -> guest serial input (PL011 RX), same semantics as hv/hv.
+    if (stdinOpen) {
+      struct pollfd pfd;
+      pfd.fd = 0;
+      pfd.events = POLLIN;
+      pfd.revents = 0;
+      while (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        uint8_t buf[64];
+        ssize_t n = ::read(0, buf, sizeof buf);
+        if (n <= 0) {
+          stdinOpen = false;
+          break;
+        }
+        for (ssize_t i = 0; i < n; ++i) vm.m.uart_inject(buf[i]);
+        if (n < (ssize_t)sizeof buf) break;
+      }
+      if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) stdinOpen = false;
+    }
     uint64_t budget = opt.maxSteps - totalSteps;
     if (budget > gpuSlice) budget = gpuSlice;
 
@@ -158,19 +184,16 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpy(deviceState, &devCopy, sizeof(gpuvm::A64State),
                           cudaMemcpyHostToDevice));
 
-    cudaEvent_t evStart, evStop;
-    CUDA_CHECK(cudaEventCreate(&evStart));
-    CUDA_CHECK(cudaEventCreate(&evStop));
     CUDA_CHECK(cudaEventRecord(evStart));
     vcpu_sys_kernel<<<1, 1>>>(deviceState, budget, deviceSteps);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(evStop));
-    CUDA_CHECK(cudaEventSynchronize(evStop));
+    // Stream sync honors cudaDeviceScheduleBlockingSync; cudaEventSynchronize
+    // busy-spins the host CPU on this driver for the whole kernel runtime.
+    CUDA_CHECK(cudaStreamSynchronize(0));
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, evStart, evStop));
     kernelMs += ms;
-    CUDA_CHECK(cudaEventDestroy(evStart));
-    CUDA_CHECK(cudaEventDestroy(evStop));
 
     uint64_t ran = 0;
     CUDA_CHECK(cudaMemcpy(&ran, deviceSteps, sizeof(uint64_t), cudaMemcpyDeviceToHost));
@@ -185,10 +208,12 @@ int main(int argc, char** argv) {
       double dt = std::chrono::duration<double>(nowWall - lastTelemetry).count();
       double mips = dt > 0 ? ((double)(totalSteps - lastTelemetrySteps) / dt) / 1e6 : 0.0;
       fprintf(stderr,
-              "gpuvm-sys: telemetry steps=%llu mips=%.2f pc=0x%llx el=%u exc=%llu undef=%llu uart=%zu\n",
+              "gpuvm-sys: telemetry steps=%llu mips=%.2f pc=0x%llx el=%u exc=%llu undef=%llu uart=%zu "
+              "disk_read=%llu disk_write=%llu\n",
               (unsigned long long)totalSteps, mips, (unsigned long long)vm.s.pc, vm.s.el,
               (unsigned long long)vm.s.exc_count, (unsigned long long)vm.s.undef_count,
-              vm.m.uart.log.size());
+              vm.m.uart.log.size(), (unsigned long long)vm.m.disk_read_bytes,
+              (unsigned long long)vm.m.disk_write_bytes);
       lastTelemetry = nowWall;
       lastTelemetrySteps = totalSteps;
     }
@@ -203,6 +228,8 @@ int main(int argc, char** argv) {
     if (!vm.handle_trap()) stop = true;
   }
 
+  CUDA_CHECK(cudaEventDestroy(evStart));
+  CUDA_CHECK(cudaEventDestroy(evStop));
   auto wallEnd = std::chrono::steady_clock::now();
   double wallMs = std::chrono::duration<double, std::milli>(wallEnd - wallStart).count();
   double mips = kernelMs > 0 ? ((double)totalSteps / (kernelMs / 1000.0)) / 1e6 : 0.0;

@@ -146,5 +146,14 @@ Two host runners use it:
   bytes) used by the panel node agent; no synthetic values are reported in real
   mode.
 - Panel real mode spawns `hv/hv`/`gpuvm-sys` via the node agent (`GPUVM_BACKEND`,
-  `GPUVM_KERNEL`, `GPUVM_INITRD`, `GPUVM_IMAGES_DIR`, ...); VM lifecycle commands
-  are queued through heartbeats and reports come from the hypervisor process.
+  `GPUVM_KERNEL`, `GPUVM_INITRD`, `GPUVM_IMAGES_DIR`, ...); `GPUVM_BACKEND` defaults to
+  `gpu` (`gpu/gpuvm-sys`), with `cpu` kept as an explicit debug/reference fallback. VM
+  lifecycle commands are queued through heartbeats and reports come from the hypervisor
+  process.
+- The GPU system runner waits for each slice with `cudaStreamSynchronize` under
+  `cudaDeviceScheduleBlockingSync`; `cudaEventSynchronize` busy-spun a full host core
+  on this driver, whereas the stream sync leaves host CPU usage low while the CUDA thread
+  executes the guest. Guest RAM stays pinned host RAM (zero-copy) and disk I/O counters
+  come from the virtio-blk path.
+- The live panel WebSocket streams the raw PL011 console (bidirectional, `stdin` →
+  `uart_inject`) and per-VM metrics (host CPU%, RSS, disk read/write B/s, MIPS, steps, PC).

@@ -88,6 +88,11 @@ type VM struct {
 	BootCount      int       `json:"boot_count"`
 	ThroughputMips float64   `json:"throughput_mips"`
 	CPUPercent     float64   `json:"cpu_percent"`
+	RAMUsedMB      int       `json:"ram_used_mb"`
+	DiskReadBytes  uint64    `json:"disk_read_bytes"`
+	DiskWriteBytes uint64    `json:"disk_write_bytes"`
+	DiskReadBps    float64   `json:"disk_read_bps"`
+	DiskWriteBps   float64   `json:"disk_write_bps"`
 	Steps          uint64    `json:"steps"`
 	PC             string    `json:"pc"`
 	Backend        string    `json:"backend"`
@@ -183,15 +188,29 @@ type HeartbeatRequest struct {
 
 // HeartbeatVM is the real runtime state/telemetry of one VM process on a node.
 type HeartbeatVM struct {
-	ID         string   `json:"id"`
-	Status     string   `json:"status"`
-	Mips       float64  `json:"mips"`
-	Steps      uint64   `json:"steps"`
-	PC         string   `json:"pc,omitempty"`
-	CPUPercent float64  `json:"cpu_percent,omitempty"`
-	Backend    string   `json:"backend,omitempty"`
-	Error      string   `json:"error,omitempty"`
-	Console    []string `json:"console,omitempty"`
+	ID             string   `json:"id"`
+	Status         string   `json:"status"`
+	Mips           float64  `json:"mips"`
+	Steps          uint64   `json:"steps"`
+	PC             string   `json:"pc,omitempty"`
+	CPUPercent     float64  `json:"cpu_percent,omitempty"`
+	RAMUsedMB      int      `json:"ram_used_mb,omitempty"`
+	DiskReadBytes  uint64   `json:"disk_read_bytes,omitempty"`
+	DiskWriteBytes uint64   `json:"disk_write_bytes,omitempty"`
+	DiskReadBps    float64  `json:"disk_read_bps,omitempty"`
+	DiskWriteBps   float64  `json:"disk_write_bps,omitempty"`
+	Backend        string   `json:"backend,omitempty"`
+	Error          string   `json:"error,omitempty"`
+	Console        []string `json:"console,omitempty"`
+}
+
+// VMConsoleSnapshot is returned by a node agent's local API for one VM.
+// Console is a raw incremental chunk beginning at the caller's offset.
+type VMConsoleSnapshot struct {
+	VM         HeartbeatVM `json:"vm"`
+	Console    string      `json:"console"`
+	NextOffset uint64      `json:"next_offset"`
+	Reset      bool        `json:"reset"`
 }
 
 // VMCommand is a lifecycle instruction queued by the coordinator for a node agent.
@@ -205,6 +224,7 @@ type VMCommand struct {
 	Image    string `json:"image,omitempty"`
 	MAC      string `json:"mac,omitempty"`
 	GPUID    string `json:"gpu_id,omitempty"`
+	Input    string `json:"input,omitempty"`
 }
 
 // HeartbeatResponse is returned by the coordinator heartbeat endpoint.

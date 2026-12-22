@@ -54,6 +54,8 @@ func Web() {
 			pr.Put("/vms/{id}", apiController.VMUpdate)
 			pr.Delete("/vms/{id}", apiController.VMDelete)
 			pr.Post("/vms/{id}/action", apiController.VMAction)
+			// Live WebSocket: VM metrics + serial console (including keyboard input).
+			pr.Get("/vms/{id}/ws", apiController.VMConsoleWS)
 		})
 	})
 }

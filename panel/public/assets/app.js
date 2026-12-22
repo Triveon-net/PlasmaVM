@@ -47,6 +47,7 @@ const S = {
   polling: false,
   refreshAgain: false,
   hist: { throughput: [], util: [], exit: [] },
+  term: null,
   eventsFilter: 'all',
   confirmHandler: null,
 };
@@ -225,6 +226,7 @@ function setLoginError(message) {
 
 function showLogin() {
   stopPolling();
+  closeTerm();
   S.user = null;
   document.getElementById('app-shell').classList.add('hidden');
   document.getElementById('login-view').classList.remove('hidden');
@@ -256,6 +258,7 @@ async function handleLogout() {
   S.state = null;
   S.route = { view: 'dashboard', nodeId: null, vmId: null };
   S.hist = { throughput: [], util: [], exit: [] };
+  closeTerm();
   showLogin();
 }
 
@@ -566,12 +569,19 @@ function vmTable(vms, opts = {}) {
   </div>`;
 }
 
-function tile(label, value, sub = '', mono = false) {
+function tile(label, value, sub = '', mono = false, valueId = '') {
   return `<div class="info-tile">
     <div class="k">${esc(label)}</div>
-    <div class="v ${mono ? 'mono' : ''}">${esc(value)}</div>
+    <div class="v ${mono ? 'mono' : ''}"${valueId ? ` id="${esc(valueId)}"` : ''}>${esc(value)}</div>
     ${sub ? `<div class="sub">${esc(sub)}</div>` : ''}
   </div>`;
+}
+
+function fmtRate(bytesPerSec) {
+  const v = Math.max(0, Number(bytesPerSec) || 0);
+  if (v >= 1048576) return `${(v / 1048576).toFixed(2).replace('.', ',')} MB/s`;
+  if (v >= 1024) return `${(v / 1024).toFixed(1).replace('.', ',')} KB/s`;
+  return `${Math.round(v)} B/s`;
 }
 
 // ---------- views ----------
@@ -768,6 +778,8 @@ function renderVM() {
   const corePct = gpu ? pctOf(gpu.cores_used, gpu.cores) : 0;
   const vramPct = gpu ? pctOf(gpu.vram_used_mb, gpu.vram_total_mb) : 0;
   const offline = node && node.status !== 'online';
+  const term = ensureTerm(vm.id);
+  const live = liveVMMetrics(vm);
 
   const actions = [];
   if (canWrite()) {
@@ -788,10 +800,12 @@ function renderVM() {
     actions.push(`<button class="btn danger" data-action="vm-delete" data-vm="${esc(vm.id)}" ${deleteDisabled ? 'disabled title="VM zuerst stoppen"' : ''}>${icon('trash', 13)} Löschen</button>`);
   }
 
-  const consoleLines = (vm.console || []).map((line) => {
-    const dim = line.includes('[gpuvm]');
-    return `<span class="line ${dim ? 'dim' : ''}">${esc(line)}</span>`;
-  }).join('') || '<span class="line dim">Keine Konsolenausgabe.</span>';
+  const consoleHtml = (term && term.primed)
+    ? term.vt.renderHTML()
+    : esc((vm.console || []).join(''));
+  const liveCpu = Math.round(Number(live.cpu_percent) || 0);
+  const liveRam = Number(live.ram_used_mb) || 0;
+  const liveMips = Number(live.throughput_mips) || 0;
 
   const gpuSection = gpu && node ? gpuCard(node, gpu) : '<div class="empty-state">Zugewiesene GPU nicht gefunden.</div>';
   const eventsHtml = vmEvents.length ? `<div class="event-list">${vmEvents.map(eventRow).join('')}</div>` : '<div class="empty-state">Noch keine Events für diese VM.</div>';
@@ -821,7 +835,7 @@ function renderVM() {
           ${tile('IP-Adresse', vm.ip || '–', vm.network || 'vmbr0', true)}
           ${tile('MAC', vm.mac || '–', 'virtio-net', true)}
           ${tile('Boots', `${vm.boot_count}`, `erstellt ${fmtDateTime(vm.created_at)}`)}
-          ${tile('Guest-Schritte', vm.steps ? fmtInt(vm.steps) : '–', `PC ${vm.pc || '–'}`)}
+          ${tile('Guest-Schritte', vm.steps ? fmtInt(vm.steps) : '–', `PC ${vm.pc || '–'}`, false, 'vm-tile-steps')}
           ${tile('Backend', vm.backend || (isDemo() ? 'simuliert' : '–'), 'gpuvm Laufzeit')}
           ${tile('Aktualisiert', timeAgo(vm.updated_at), fmtDateTime(vm.updated_at))}
         </div>
@@ -831,12 +845,14 @@ function renderVM() {
       <div class="stack">
         <div class="card">
           <div class="card-head">
-            <div class="card-title">${icon('terminal')} Serielle Konsole</div>
-            <span class="tag">${isDemo() ? 'Platzhalter · simuliert' : 'live'}</span>
+            <div class="card-title">${icon('terminal')} Konsole (seriell · interaktiv)</div>
+            <span class="tag" id="vm-term-status">${isDemo() ? 'Demo · WebSocket' : 'verbindet…'}</span>
           </div>
           <div class="card-body">
-            <div class="console" id="vm-console">${consoleLines}</div>
-            <div class="field-help" style="margin-top:8px">${isDemo() ? 'Demo-Modus: simulierte Konsole.' : 'Live-UART-Ausgabe (PL011) des gpuvm-Prozesses auf der Node.'}</div>
+            <div class="console terminal" id="vm-console" tabindex="0" role="textbox" aria-label="VM-Konsole" spellcheck="false">
+              <pre class="console-text" id="vm-console-text">${consoleHtml || '<span class="console-empty">Keine Konsolenausgabe.</span>'}</pre>
+            </div>
+            <div class="field-help" style="margin-top:8px">Interaktive serielle Konsole (PL011 / ttyAMA0) über WebSocket. Klicken zum Fokussieren, tippen sendet Tastatureingaben an den Gast.</div>
           </div>
         </div>
         <div class="card">
@@ -847,15 +863,25 @@ function renderVM() {
       <div class="stack">
         <div class="card">
           <div class="card-head">
-            <div class="card-title">${icon('activity')} VM-Metriken</div>
-            <span class="tag">${isDemo() ? 'simuliert' : 'live'}</span>
+            <div class="card-title">${icon('activity')} Live-Metriken</div>
+            <span class="tag" id="vm-live-source">${isDemo() ? 'simuliert' : 'WebSocket'}</span>
           </div>
           <div class="card-body">
             <div class="metric-strip">
-              <div class="metric-mini"><div class="k">Throughput</div><div class="v">${vm.throughput_mips ? `${Number(vm.throughput_mips).toFixed(1)}` : '0.0'} MIPS</div></div>
-              <div class="metric-mini"><div class="k">vCPU-Last</div><div class="v">${Math.round(vm.cpu_percent || 0)}%</div></div>
-              <div class="metric-mini"><div class="k">GPU-Util</div><div class="v">${gpu ? Math.round(gpu.utilization_percent || 0) : 0}%</div></div>
+              <div class="metric-mini"><div class="k">Host-CPU</div><div class="v" id="vm-m-cpu">${liveCpu}%</div></div>
+              <div class="metric-mini"><div class="k">RAM (Host)</div><div class="v" id="vm-m-ram">${fmtMB(liveRam)} / ${fmtMB(vm.memory_mb)}</div></div>
+              <div class="metric-mini"><div class="k">Disk lesen</div><div class="v" id="vm-m-disk-r">${fmtRate(live.disk_read_bps)}</div></div>
+              <div class="metric-mini"><div class="k">Disk schreiben</div><div class="v" id="vm-m-disk-w">${fmtRate(live.disk_write_bps)}</div></div>
+              <div class="metric-mini"><div class="k">Throughput</div><div class="v" id="vm-m-mips">${liveMips.toFixed(2)} MIPS</div></div>
+              <div class="metric-mini"><div class="k">Guest-PC</div><div class="v" id="vm-m-pc">${esc(live.pc || '–')}</div></div>
+              <div class="metric-mini"><div class="k">GPU-Util</div><div class="v" id="vm-m-gpuutil">${gpu ? Math.round(gpu.utilization_percent || 0) : 0}%</div></div>
               <div class="metric-mini"><div class="k">GPU-Temp</div><div class="v">${gpu ? Math.round(gpu.temp_c || 0) : 0}°C</div></div>
+            </div>
+            <div class="chart-wrap" style="margin-top:12px"><canvas id="vm-live-chart" class="chart-canvas" style="height:120px"></canvas></div>
+            <div class="chart-legend">
+              <span class="key"><span class="swatch"></span>Host-CPU <b class="mono" id="vm-legend-cpu">${liveCpu}%</b></span>
+              <span class="key"><span class="swatch green"></span>RAM <b class="mono" id="vm-legend-ram">${Math.round(pctOf(liveRam, vm.memory_mb))}%</b></span>
+              <span class="key"><span class="swatch orange"></span>Disk <b class="mono" id="vm-legend-disk">${fmtRate((Number(live.disk_read_bps) || 0) + (Number(live.disk_write_bps) || 0))}</b></span>
             </div>
             ${gpu ? `<div style="margin-top:14px">
               <div class="meter-row">
@@ -1067,6 +1093,541 @@ function drawCharts() {
     ctx.fillStyle = s.color;
     ctx.fill();
   }
+}
+
+// ---------- VM live stream (WebSocket) + terminal ----------
+
+const TERM_MAX_LINES = 1500;
+const TERM_MAX_COLS = 240;
+
+class VT {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.lines = [''];
+    this.row = 0;
+    this.col = 0;
+    this.saved = { row: 0, col: 0 };
+    this.escPending = '';
+  }
+
+  ensureRow() {
+    while (this.lines.length <= this.row) this.lines.push('');
+  }
+
+  goto(row, col) {
+    this.row = Math.max(0, row);
+    this.col = Math.max(0, Math.min(TERM_MAX_COLS, col));
+    this.ensureRow();
+  }
+
+  newline() {
+    this.row++;
+    this.col = 0;
+    if (this.row >= TERM_MAX_LINES) {
+      this.lines.shift();
+      this.row--;
+    }
+    this.ensureRow();
+  }
+
+  put(ch) {
+    this.ensureRow();
+    let line = this.lines[this.row] || '';
+    if (line.length < this.col) line += ' '.repeat(this.col - line.length);
+    line = line.slice(0, this.col) + ch + line.slice(this.col + ch.length);
+    this.lines[this.row] = line;
+    this.col += ch.length;
+    if (this.col >= TERM_MAX_COLS) this.newline();
+  }
+
+  eraseLine(mode) {
+    this.ensureRow();
+    let line = this.lines[this.row] || '';
+    if (mode === 0) line = line.slice(0, this.col);
+    else if (mode === 1) line = ' '.repeat(Math.min(this.col, line.length)) + line.slice(this.col);
+    else line = '';
+    this.lines[this.row] = line;
+  }
+
+  eraseDisplay(mode) {
+    if (mode === 2 || mode === 3) {
+      this.lines = [''];
+      this.row = 0;
+      this.col = 0;
+      return;
+    }
+    if (mode === 0) {
+      this.eraseLine(0);
+      if (this.lines.length > this.row + 1) this.lines.length = this.row + 1;
+    } else if (mode === 1) {
+      for (let r = 0; r < this.row; r++) this.lines[r] = '';
+      this.eraseLine(1);
+    }
+  }
+
+  insertChars(n) {
+    this.ensureRow();
+    let line = this.lines[this.row] || '';
+    if (line.length < this.col) line += ' '.repeat(this.col - line.length);
+    this.lines[this.row] = line.slice(0, this.col) + ' '.repeat(n) + line.slice(this.col);
+  }
+
+  deleteChars(n) {
+    this.ensureRow();
+    const line = this.lines[this.row] || '';
+    this.lines[this.row] = line.slice(0, this.col) + line.slice(this.col + n);
+  }
+
+  eraseChars(n) {
+    this.ensureRow();
+    let line = this.lines[this.row] || '';
+    if (line.length < this.col) line += ' '.repeat(this.col - line.length);
+    this.lines[this.row] = line.slice(0, this.col) + ' '.repeat(n) + line.slice(this.col + n);
+  }
+
+  insertLines(n) {
+    this.ensureRow();
+    this.lines.splice(this.row, 0, ...Array(n).fill(''));
+    if (this.lines.length > TERM_MAX_LINES) this.lines.length = TERM_MAX_LINES;
+  }
+
+  deleteLines(n) {
+    this.ensureRow();
+    this.lines.splice(this.row, n);
+    if (!this.lines.length) this.lines.push('');
+  }
+
+  reverseIndex() {
+    if (this.row > 0) {
+      this.row--;
+    } else {
+      this.lines.unshift('');
+      if (this.lines.length > TERM_MAX_LINES) this.lines.length = TERM_MAX_LINES;
+    }
+  }
+
+  csi(raw, final) {
+    const priv = /^[?>!]/.test(raw);
+    const clean = raw.replace(/^[?>!]/, '');
+    const nums = clean === '' ? [] : clean.split(';').map((p) => {
+      const v = parseInt(p, 10);
+      return Number.isFinite(v) ? v : 0;
+    });
+    const n = nums[0] || 0;
+    const n1 = Math.max(1, n);
+    if (final === 'm' || priv) return;
+    switch (final) {
+      case 'A': this.row = Math.max(0, this.row - n1); this.ensureRow(); break;
+      case 'B': this.row = Math.min(TERM_MAX_LINES - 1, this.row + n1); this.ensureRow(); break;
+      case 'C': this.col = Math.min(TERM_MAX_COLS, this.col + n1); break;
+      case 'D': this.col = Math.max(0, this.col - n1); break;
+      case 'E': this.row += n1; this.col = 0; this.ensureRow(); if (this.row >= TERM_MAX_LINES) { this.lines.shift(); this.row--; } break;
+      case 'F': this.row = Math.max(0, this.row - n1); this.col = 0; this.ensureRow(); break;
+      case 'G': this.col = Math.max(0, Math.min(TERM_MAX_COLS, n1 - 1)); break;
+      case 'd': this.goto(Math.max(1, n1) - 1, this.col); break;
+      case 'H': case 'f': this.goto(Math.max(1, nums[0] || 1) - 1, Math.max(1, nums[1] || 1) - 1); break;
+      case 'J': this.eraseDisplay(n); break;
+      case 'K': this.eraseLine(n); break;
+      case 'P': this.deleteChars(n1); break;
+      case '@': this.insertChars(n1); break;
+      case 'X': this.eraseChars(n1); break;
+      case 'L': this.insertLines(n1); break;
+      case 'M': this.deleteLines(n1); break;
+      case 'S': this.lines.splice(0, n1); this.ensureRow(); break;
+      case 'T': this.lines.unshift(...Array(n1).fill('')); if (this.lines.length > TERM_MAX_LINES) this.lines.length = TERM_MAX_LINES; this.ensureRow(); break;
+      case 's': this.saved = { row: this.row, col: this.col }; break;
+      case 'u': this.goto(this.saved.row, this.saved.col); break;
+    }
+  }
+
+  feed(text) {
+    if (!text) return;
+    if (this.escPending) {
+      text = this.escPending + text;
+      this.escPending = '';
+    }
+    let i = 0;
+    while (i < text.length) {
+      const code = text.charCodeAt(i);
+      if (code === 0x1b) {
+        const rest = text.slice(i);
+        if (rest.length < 2) {
+          this.escPending = rest;
+          return;
+        }
+        const kind = rest[1];
+        if (kind === '[') {
+          let j = 2;
+          while (j < rest.length) {
+            const c = rest.charCodeAt(j);
+            if (c >= 0x40 && c <= 0x7e) break;
+            j++;
+          }
+          if (j >= rest.length) {
+            this.escPending = rest;
+            return;
+          }
+          this.csi(rest.slice(2, j), rest[j]);
+          i += j + 1;
+          continue;
+        }
+        if (kind === ']') {
+          let end = -1;
+          for (let j = 2; j < rest.length; j++) {
+            if (rest.charCodeAt(j) === 7) { end = j + 1; break; }
+            if (rest.charCodeAt(j) === 0x1b && rest[j + 1] === '\\') { end = j + 2; break; }
+          }
+          if (end < 0) {
+            this.escPending = rest;
+            return;
+          }
+          i += end;
+          continue;
+        }
+        if ('()*+#'.includes(kind)) {
+          if (rest.length < 3) {
+            this.escPending = rest;
+            return;
+          }
+          i += 3;
+          continue;
+        }
+        if (kind === '7') this.saved = { row: this.row, col: this.col };
+        else if (kind === '8') this.goto(this.saved.row, this.saved.col);
+        else if (kind === 'M') this.reverseIndex();
+        else if (kind === 'D') this.newline();
+        else if (kind === 'E') { this.newline(); this.col = 0; }
+        else if (kind === 'c') this.reset();
+        i += 2;
+        continue;
+      }
+      if (code === 0x0d) { this.col = 0; i++; continue; }
+      if (code === 0x0a) { this.newline(); i++; continue; }
+      if (code === 0x08) { if (this.col > 0) this.col--; i++; continue; }
+      if (code === 0x09) { this.col = Math.min(TERM_MAX_COLS - 1, (Math.floor(this.col / 8) + 1) * 8); i++; continue; }
+      if (code < 0x20 || code === 0x7f) { i++; continue; }
+      this.put(text[i]);
+      i++;
+    }
+  }
+
+  renderHTML() {
+    if (!this.lines.length) this.lines = [''];
+    if (this.row >= this.lines.length) this.row = this.lines.length - 1;
+    return this.lines.map((line, idx) => {
+      if (idx !== this.row) return esc(line);
+      const col = Math.max(0, Math.min(this.col, TERM_MAX_COLS));
+      const padded = line.length < col ? line + ' '.repeat(col - line.length) : line;
+      const before = esc(padded.slice(0, col));
+      const cur = col < padded.length ? padded[col] : ' ';
+      const after = esc(padded.slice(col + 1));
+      return `${before}<span class="term-cursor">${esc(cur)}</span>${after}`;
+    }).join('\n');
+  }
+}
+
+function liveVMMetrics(vm) {
+  const base = {
+    id: vm.id,
+    status: vm.status,
+    vcpus: vm.vcpus,
+    memory_mb: vm.memory_mb,
+    disk_gb: vm.disk_gb,
+    throughput_mips: Number(vm.throughput_mips) || 0,
+    cpu_percent: Number(vm.cpu_percent) || 0,
+    ram_used_mb: Number(vm.ram_used_mb) || 0,
+    disk_read_bytes: Number(vm.disk_read_bytes) || 0,
+    disk_write_bytes: Number(vm.disk_write_bytes) || 0,
+    disk_read_bps: Number(vm.disk_read_bps) || 0,
+    disk_write_bps: Number(vm.disk_write_bps) || 0,
+    steps: Number(vm.steps) || 0,
+    pc: vm.pc || '',
+    backend: vm.backend || '',
+    error: vm.error || '',
+  };
+  if (S.term && S.term.vmId === vm.id && S.term.metrics) {
+    return { ...base, ...S.term.metrics };
+  }
+  return base;
+}
+
+function ensureTerm(vmId) {
+  if (S.term && S.term.vmId === vmId) return S.term;
+  if (S.term) closeTerm();
+  const term = {
+    vmId,
+    ws: null,
+    status: 'connecting',
+    connected: false,
+    source: '',
+    vt: new VT(),
+    primed: false,
+    consoleDirty: false,
+    metrics: null,
+    hist: { cpu: [], ram: [], diskR: [], diskW: [] },
+    retry: null,
+    closed: false,
+  };
+  S.term = term;
+  connectTerm(term);
+  return term;
+}
+
+function closeTerm() {
+  const t = S.term;
+  if (!t) return;
+  t.closed = true;
+  if (t.retry) clearTimeout(t.retry);
+  if (t.ws) {
+    try {
+      t.ws.onclose = null;
+      t.ws.onmessage = null;
+      t.ws.close();
+    } catch (_) { /* ignore */ }
+  }
+  S.term = null;
+}
+
+function connectTerm(term) {
+  if (term.closed || S.term !== term) return;
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = `${proto}//${location.host}/api/vms/${encodeURIComponent(term.vmId)}/ws`;
+  let ws;
+  try {
+    ws = new WebSocket(url);
+  } catch (_) {
+    scheduleTermReconnect(term);
+    return;
+  }
+  term.ws = ws;
+  term.status = 'connecting';
+  updateTermStatus();
+  ws.onopen = () => {
+    if (S.term !== term) return;
+    term.connected = true;
+    term.primed = false;
+    term.status = 'online';
+    updateTermStatus();
+  };
+  ws.onmessage = (ev) => {
+    if (S.term !== term) return;
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (_) { return; }
+    if (!msg || msg.type !== 'vm') return;
+    applyTermMessage(term, msg);
+  };
+  ws.onclose = () => {
+    if (S.term !== term) return;
+    term.connected = false;
+    term.ws = null;
+    term.status = 'offline';
+    updateTermStatus();
+    scheduleTermReconnect(term);
+  };
+  ws.onerror = () => {
+    try { ws.close(); } catch (_) { /* ignore */ }
+  };
+}
+
+function scheduleTermReconnect(term) {
+  if (term.closed || S.term !== term || term.retry) return;
+  term.retry = setTimeout(() => {
+    term.retry = null;
+    connectTerm(term);
+  }, 2000);
+}
+
+function applyTermMessage(term, msg) {
+  if (!msg.vm) return;
+  term.metrics = msg.vm;
+  term.source = msg.source || '';
+  term.status = 'online';
+  if (msg.console_reset || !term.primed) {
+    term.vt.reset();
+    term.primed = true;
+    term.consoleDirty = true;
+  }
+  if (msg.console) {
+    term.vt.feed(msg.console);
+    term.consoleDirty = true;
+  }
+  pushVMTermHistory(term, msg.vm);
+  updateTermView(term);
+}
+
+function pushVMTermHistory(term, vm) {
+  const h = term.hist;
+  const mem = Math.max(1, Number(vm.memory_mb) || 1);
+  const ramPct = Math.min(100, Math.max(0, ((Number(vm.ram_used_mb) || 0) / mem) * 100));
+  const cpu = Math.min(100, Math.max(0, Number(vm.cpu_percent) || 0));
+  const dr = Math.max(0, Number(vm.disk_read_bps) || 0) / 1048576;
+  const dw = Math.max(0, Number(vm.disk_write_bps) || 0) / 1048576;
+  h.cpu.push(cpu);
+  h.ram.push(ramPct);
+  h.diskR.push(dr);
+  h.diskW.push(dw);
+  for (const key of ['cpu', 'ram', 'diskR', 'diskW']) {
+    if (h[key].length > 120) h[key].shift();
+  }
+}
+
+function updateTermStatus() {
+  const el = document.getElementById('vm-term-status');
+  if (!el) return;
+  const t = S.term;
+  if (!t) return;
+  const labels = {
+    connecting: 'verbindet…',
+    online: 'live · WebSocket',
+    offline: 'getrennt · Reconnect',
+    closed: 'beendet',
+  };
+  el.textContent = labels[t.status] || t.status;
+  el.classList.toggle('live', t.status === 'online');
+}
+
+function updateTermView(term) {
+  if (!term || !term.metrics) return;
+  const vm = term.metrics;
+  const mem = Math.max(1, Number(vm.memory_mb) || 1);
+  const ram = Number(vm.ram_used_mb) || 0;
+  const ramPct = Math.min(100, Math.max(0, (ram / mem) * 100));
+  const cpu = Math.min(100, Math.max(0, Number(vm.cpu_percent) || 0));
+  const setText = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  setText('vm-m-cpu', `${Math.round(cpu)}%`);
+  setText('vm-m-ram', `${fmtMB(ram)} / ${fmtMB(vm.memory_mb)}`);
+  setText('vm-m-disk-r', fmtRate(vm.disk_read_bps));
+  setText('vm-m-disk-w', fmtRate(vm.disk_write_bps));
+  setText('vm-m-mips', `${(Number(vm.throughput_mips) || 0).toFixed(2)} MIPS`);
+  setText('vm-m-pc', vm.pc || '–');
+  setText('vm-legend-cpu', `${Math.round(cpu)}%`);
+  setText('vm-legend-ram', `${Math.round(ramPct)}%`);
+  setText('vm-legend-disk', fmtRate((Number(vm.disk_read_bps) || 0) + (Number(vm.disk_write_bps) || 0)));
+  if (vm.steps) setText('vm-tile-steps', fmtInt(vm.steps));
+  const srcEl = document.getElementById('vm-live-source');
+  if (srcEl) {
+    srcEl.textContent = term.source === 'node' ? 'WebSocket · Node-Agent' : 'WebSocket · Heartbeat';
+  }
+  updateTermStatus();
+  if (term.consoleDirty) {
+    const textEl = document.getElementById('vm-console-text');
+    const consoleEl = document.getElementById('vm-console');
+    if (textEl) {
+      const wasBottom = consoleEl
+        ? (consoleEl.scrollHeight - consoleEl.scrollTop - consoleEl.clientHeight < 80)
+        : true;
+      textEl.innerHTML = term.primed ? term.vt.renderHTML() : '';
+      if (consoleEl && wasBottom) consoleEl.scrollTop = consoleEl.scrollHeight;
+      term.consoleDirty = false;
+    }
+  }
+  drawVMLiveChart();
+}
+
+function drawVMLiveChart() {
+  const canvas = document.getElementById('vm-live-chart');
+  if (!canvas) return;
+  const term = S.term;
+  const h = term ? term.hist : { cpu: [], ram: [], diskR: [], diskW: [] };
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(220, Math.floor(rect.width || 320));
+  const height = 120;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.floor(w * dpr);
+  canvas.height = Math.floor(height * dpr);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, height);
+
+  const pad = { l: 6, r: 6, t: 8, b: 8 };
+  ctx.strokeStyle = 'rgba(255,255,255,0.055)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.t + ((height - pad.t - pad.b) * i) / 4;
+    ctx.beginPath();
+    ctx.moveTo(pad.l, y);
+    ctx.lineTo(w - pad.r, y);
+    ctx.stroke();
+  }
+
+  const diskMax = Math.max(0.1, ...h.diskR, ...h.diskW);
+  const series = [
+    { data: h.cpu, color: '#4c9aff', max: 100 },
+    { data: h.ram, color: '#3fb950', max: 100 },
+    { data: h.diskR, color: '#ff7a1a', max: diskMax },
+    { data: h.diskW, color: '#a371f7', max: diskMax },
+  ];
+  for (const s of series) {
+    const data = s.data;
+    if (!data.length) continue;
+    const max = s.max || 1;
+    const stepX = data.length > 1 ? (w - pad.l - pad.r) / (data.length - 1) : 0;
+    const pts = data.map((v, i) => [
+      pad.l + i * stepX,
+      pad.t + (height - pad.t - pad.b) * (1 - Math.max(0, Math.min(1, v / max))),
+    ]);
+    ctx.beginPath();
+    pts.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])));
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 1.6;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.stroke();
+    const last = pts[pts.length - 1];
+    ctx.beginPath();
+    ctx.arc(last[0], last[1], 2.2, 0, Math.PI * 2);
+    ctx.fillStyle = s.color;
+    ctx.fill();
+  }
+}
+
+function sendConsoleInput(data) {
+  const t = S.term;
+  if (!t || !t.ws || t.ws.readyState !== 1) {
+    toast('VM-Konsole ist nicht verbunden.', 'error');
+    return false;
+  }
+  t.ws.send(JSON.stringify({ type: 'input', data }));
+  return true;
+}
+
+function keyToConsoleData(e) {
+  if (e.ctrlKey && !e.altKey && !e.metaKey) {
+    const k = e.key.toLowerCase();
+    if (k.length === 1 && k >= 'a' && k <= 'z') return String.fromCharCode(k.charCodeAt(0) - 96);
+    if (e.key === '[') return '\x1b';
+    if (e.key === '\\') return '\x1c';
+    if (e.key === ']') return '\x1d';
+    if (e.key === '^') return '\x1e';
+    if (e.key === '_') return '\x1f';
+    if (e.key === '@') return '\x00';
+  }
+  switch (e.key) {
+    case 'Enter': return '\r';
+    case 'Backspace': return '\x7f';
+    case 'Tab': return '\t';
+    case 'Escape': return '\x1b';
+    case 'ArrowUp': return '\x1b[A';
+    case 'ArrowDown': return '\x1b[B';
+    case 'ArrowRight': return '\x1b[C';
+    case 'ArrowLeft': return '\x1b[D';
+    case 'Home': return '\x1b[H';
+    case 'End': return '\x1b[F';
+    case 'PageUp': return '\x1b[5~';
+    case 'PageDown': return '\x1b[6~';
+    case 'Delete': return '\x1b[3~';
+    case 'Insert': return '\x1b[2~';
+  }
+  if (e.altKey && e.key.length === 1) return '\x1b' + e.key;
+  if (e.key.length === 1) return e.key;
+  return '';
 }
 
 // ---------- modal ----------
@@ -1539,9 +2100,16 @@ async function handleAction(el) {
 
 function renderAll() {
   if (!S.state) return;
+  const vmViewId = S.route.view === 'vm' ? String(S.route.vmId || '') : '';
+  if (S.term && (!vmViewId || S.term.vmId !== vmViewId)) closeTerm();
   updateChrome();
   renderTree();
   const view = document.getElementById('view');
+  const oldConsole = document.getElementById('vm-console');
+  const hadTermFocus = !!oldConsole && document.activeElement === oldConsole;
+  const oldScroll = oldConsole
+    ? { top: oldConsole.scrollTop, bottom: oldConsole.scrollHeight - oldConsole.scrollTop - oldConsole.clientHeight < 80 }
+    : null;
   let html;
   switch (S.route.view) {
     case 'node': html = renderNode(); break;
@@ -1552,8 +2120,27 @@ function renderAll() {
   }
   view.innerHTML = html;
   drawCharts();
-  const consoleEl = document.getElementById('vm-console');
-  if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
+  const term = S.term;
+  if (term && vmViewId && term.vmId === vmViewId) {
+    if (term.primed) {
+      const textEl = document.getElementById('vm-console-text');
+      if (textEl) textEl.innerHTML = term.vt.renderHTML();
+    }
+    const consoleEl = document.getElementById('vm-console');
+    if (consoleEl) {
+      if (oldScroll && !oldScroll.bottom) consoleEl.scrollTop = oldScroll.top;
+      else consoleEl.scrollTop = consoleEl.scrollHeight;
+      if (hadTermFocus) consoleEl.focus({ preventScroll: true });
+    }
+    if (term.metrics) updateTermView(term);
+    else {
+      updateTermStatus();
+      drawVMLiveChart();
+    }
+  } else {
+    const consoleEl = document.getElementById('vm-console');
+    if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
+  }
 }
 
 // ---------- events / init ----------
@@ -1564,6 +2151,11 @@ document.addEventListener('click', async (e) => {
     e.preventDefault();
     e.stopPropagation();
     await handleAction(actionEl);
+    return;
+  }
+  if (e.target.closest('#vm-console')) {
+    const consoleEl = document.getElementById('vm-console');
+    if (consoleEl) consoleEl.focus({ preventScroll: true });
     return;
   }
   const row = e.target.closest('[data-href]');
@@ -1601,7 +2193,24 @@ document.addEventListener('change', (e) => {
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !document.getElementById('modal-root').classList.contains('hidden')) {
     closeModal();
+    return;
   }
+  if (e.target && e.target.id === 'vm-console') {
+    if (e.ctrlKey && !e.altKey && !e.metaKey && (e.key === 'c' || e.key === 'C') && String(window.getSelection())) return;
+    const data = keyToConsoleData(e);
+    if (data) {
+      e.preventDefault();
+      sendConsoleInput(data);
+    }
+  }
+});
+
+document.addEventListener('paste', (e) => {
+  if (!e.target || e.target.id !== 'vm-console') return;
+  const text = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+  if (!text) return;
+  e.preventDefault();
+  sendConsoleInput(text.replace(/\r?\n/g, '\r'));
 });
 
 document.getElementById('modal-root').addEventListener('click', (e) => {
@@ -1621,6 +2230,7 @@ window.addEventListener('hashchange', () => {
 
 window.addEventListener('resize', () => {
   drawCharts();
+  drawVMLiveChart();
 });
 
 setInterval(() => {
