@@ -58,23 +58,20 @@ int HvVm::init() {
   m.uart.output = !opt.quietUart;
 
   if (opt.vcpus < 1) opt.vcpus = 1;
-  // GICv2 has an 8-bit CPU target field and supports at most 8 CPU
-  // interfaces. Advertising more makes Linux try to online CPUs whose IPIs
-  // can never be routed, hanging SMP bringup in synchronize_rcu.
-  // The software-emulated vCPUs are slow (few MIPS total), so booting more
-  // than 2 of them livelocks Linux in timer-tick/scheduler softirq storms.
-  int maxVcpus = 1;
+  // GICv3 supports many more CPUs; the kernel image must be built with a
+  // matching CONFIG_NR_CPUS. Allow up to 4096 vCPUs (MPIDR affinity scheme).
+  int maxVcpus = 4096;
   if (const char* e = getenv("GPUVM_MAX_VCPUS")) {
     int v = atoi(e);
     if (v > 0) maxVcpus = v;
   }
-  if (maxVcpus > 8) maxVcpus = 8;
+  if (maxVcpus > 4096) maxVcpus = 4096;
   if (opt.vcpus > maxVcpus) {
-    fprintf(stderr, "hv: clamping vCPUs %d -> %d (GPUVM_MAX_VCPUS, max %d for GICv2)\n",
-            opt.vcpus, maxVcpus, 8);
+    fprintf(stderr, "hv: clamping vCPUs %d -> %d (GPUVM_MAX_VCPUS)\n", opt.vcpus, maxVcpus);
     opt.vcpus = maxVcpus;
   }
   m.cpu_count = opt.vcpus;
+  m.gic.v3 = true;
   m.gic.set_cpu_count((unsigned)opt.vcpus);
   extra.resize((size_t)(opt.vcpus > 1 ? opt.vcpus - 1 : 0));
 
@@ -171,7 +168,7 @@ int HvVm::init() {
     st.ram_base = GPUVM_RAM_BASE;
     st.ram_size = opt.ramSize;
     st.cpu_id = (uint32_t)i;
-    st.sp_el1 = (GPUVM_RAM_BASE + opt.ramSize - 0x1000ULL) & ~0xFULL;
+    st.sp_el1 = (GPUVM_RAM_BASE + opt.ramSize - 0x10000ULL * (uint64_t)(i + 1)) & ~0xFULL;
     st.cntfrq_el0 = GPUVM_CNTFRQ;
   }
   s.pc = kernelEntry;
@@ -206,14 +203,15 @@ bool HvVm::psci(A64State& cs) {
       }
       case 3: {                          // CPU_ON
         uint64_t target = cs.x[1];
-        if (target == 0) {
+        unsigned tcpu = gpuvm_mpidr_to_cpu((uint32_t)(target & 0x00FFFFFFULL));
+        if (tcpu == 0) {
           ret = (uint64_t)-4;            // ALREADY_ON
-        } else if (target >= (uint64_t)m.cpu_count) {
+        } else if (tcpu >= (uint64_t)m.cpu_count) {
           ret = (uint64_t)-2;            // INVALID_PARAMS
-        } else if (vcpu((int)target).running) {
+        } else if (vcpu((int)tcpu).running) {
           ret = (uint64_t)-4;            // ALREADY_ON
         } else {
-          A64State& st = vcpu((int)target);
+          A64State& st = vcpu((int)tcpu);
           st.pc = cs.x[2];
           st.x[0] = cs.x[3];
           st.trap = TRAP_NONE;
@@ -225,8 +223,9 @@ bool HvVm::psci(A64State& cs) {
       }
       case 4: { // AFFINITY_INFO: 0 = ON, 1 = OFF
         uint64_t target = cs.x[1];
-        if (target >= (uint64_t)m.cpu_count) ret = (uint64_t)-2;
-        else ret = vcpu((int)target).running ? 0ULL : 1ULL;
+        unsigned tcpu = gpuvm_mpidr_to_cpu((uint32_t)(target & 0x00FFFFFFULL));
+        if (tcpu >= (uint64_t)m.cpu_count) ret = (uint64_t)-2;
+        else ret = vcpu((int)tcpu).running ? 0ULL : 1ULL;
         break;
       }
       case 6: ret = 2; break; // MIGRATE_INFO_TYPE: no secure OS
@@ -322,6 +321,14 @@ bool HvVm::handle_trap(int cpu) {
       // secondary CPUs cost neither GPU time nor synthetic boot latency.
       s.wfi_wait = 1;
     }
+    return true;
+  }
+  if (s.trap == TRAP_VGIC) {
+    uint64_t out = 0;
+    m.gic.icc_access((unsigned)cpu, s.vgic_reg, s.vgic_write != 0, s.vgic_val, out);
+    s.vgic_rdata = out;
+    s.vgic_done = 1;
+    s.trap = TRAP_NONE;
     return true;
   }
   if (s.trap == TRAP_HVC || s.trap == TRAP_SMC) {

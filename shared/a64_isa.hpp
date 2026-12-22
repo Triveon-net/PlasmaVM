@@ -91,7 +91,42 @@ enum TrapReason : uint32_t {
   TRAP_SMC = 9,
   // Internal sentinel: a guest exception was delivered; caller must not trap.
   TRAP_EXC_HANDLED = 10,
+  TRAP_VGIC = 11, // GICv3 CPU-interface system register access
 };
+
+// GICv3 CPU interface (ICC_*_EL1) register IDs exchanged with the host.
+enum VgicReg : uint32_t {
+  VGIC_NONE = 0,
+  VGIC_PMR = 1,
+  VGIC_IAR1,
+  VGIC_EOIR1,
+  VGIC_HPPIR1,
+  VGIC_BPR1,
+  VGIC_CTLR,
+  VGIC_SRE,
+  VGIC_IGRPEN1,
+  VGIC_IGRPEN0,
+  VGIC_DIR,
+  VGIC_RPR,
+  VGIC_SGI1R,
+  VGIC_ASGI1R,
+  VGIC_SGI0R,
+  VGIC_AP0R0,
+  VGIC_AP1R0,
+  VGIC_BPR0,
+  VGIC_IAR0,
+  VGIC_EOIR0,
+  VGIC_HPPIR0,
+};
+
+// MPIDR affinity encoding for up to 4096 CPUs: Aff0 (4 bits, SGI target
+// list), Aff1 (8 bits), Aff2 (8 bits).
+GPUVM_HD uint32_t gpuvm_mpidr_aff(uint32_t cpu) {
+  return (cpu & 0xFu) | (((cpu >> 4) & 0xFFu) << 8) | (((cpu >> 12) & 0xFFu) << 16);
+}
+GPUVM_HD uint32_t gpuvm_mpidr_to_cpu(uint32_t aff) {
+  return (aff & 0xFu) | (((aff >> 8) & 0xFFu) << 4) | (((aff >> 16) & 0xFFu) << 12);
+}
 
 struct A64State {
   uint64_t x[32];  // x[31] is a permanent zero slot for branchless fast-path access
@@ -119,6 +154,13 @@ struct A64State {
   // 1 = more than one vCPU is executing concurrently (host-set per slice).
   // When 0, exclusive ops do not need cross-vCPU atomics and stay fast.
   uint32_t smp_active;
+  // GICv3 CPU-interface system register trap handshake with the host.
+  uint32_t vgic_done;
+  uint32_t vgic_write;
+  uint32_t vgic_reg;
+  uint64_t vgic_val;
+  uint64_t vgic_rdata;
+  uint64_t vgic_pc;
   // 32 x 128-bit FP/SIMD registers (scalar subset uses vlo; Q uses vhi too).
   uint64_t vlo[32];
   uint64_t vhi[32];
@@ -242,6 +284,12 @@ GPUVM_HD void a64_init(A64State& s) {
   s.excl_val2 = 0;
   s.wfi_wait = 0;
   s.smp_active = 0;
+  s.vgic_done = 0;
+  s.vgic_write = 0;
+  s.vgic_reg = 0;
+  s.vgic_val = 0;
+  s.vgic_rdata = 0;
+  s.vgic_pc = 0;
   for (int i = 0; i < 32; ++i) {
     s.vlo[i] = 0;
     s.vhi[i] = 0;
@@ -3618,8 +3666,48 @@ GPUVM_HD bool a64_step(A64State& s) {
       return true;
     }
     if (syskey == sysreg_key(3, 0, 0, 0, 5)) { // MPIDR_EL1
-      if (L) write_gpr(s, rt, 0x80000000ULL | (uint64_t)(s.cpu_id & 0xFFu), false, true);
+      if (L) write_gpr(s, rt, 0x80000000ULL | (uint64_t)gpuvm_mpidr_aff(s.cpu_id), false, true);
       return true;
+    }
+    // GICv3 CPU-interface system registers: trap to the host GIC model.
+    {
+      uint32_t vreg = VGIC_NONE;
+      if (syskey == sysreg_key(3, 0, 4, 6, 0)) vreg = VGIC_PMR;
+      else if (syskey == sysreg_key(3, 0, 12, 12, 0)) vreg = VGIC_IAR1;
+      else if (syskey == sysreg_key(3, 0, 12, 12, 1)) vreg = VGIC_EOIR1;
+      else if (syskey == sysreg_key(3, 0, 12, 12, 2)) vreg = VGIC_HPPIR1;
+      else if (syskey == sysreg_key(3, 0, 12, 12, 3)) vreg = VGIC_BPR1;
+      else if (syskey == sysreg_key(3, 0, 12, 12, 4)) vreg = VGIC_CTLR;
+      else if (syskey == sysreg_key(3, 0, 12, 12, 5)) vreg = VGIC_SRE;
+      else if (syskey == sysreg_key(3, 0, 12, 12, 6)) vreg = VGIC_IGRPEN0;
+      else if (syskey == sysreg_key(3, 0, 12, 12, 7)) vreg = VGIC_IGRPEN1;
+      else if (syskey == sysreg_key(3, 0, 12, 11, 1)) vreg = VGIC_DIR;
+      else if (syskey == sysreg_key(3, 0, 12, 11, 3)) vreg = VGIC_RPR;
+      else if (syskey == sysreg_key(3, 0, 12, 11, 5)) vreg = VGIC_SGI1R;
+      else if (syskey == sysreg_key(3, 0, 12, 11, 6)) vreg = VGIC_ASGI1R;
+      else if (syskey == sysreg_key(3, 0, 12, 11, 7)) vreg = VGIC_SGI0R;
+      else if (syskey == sysreg_key(3, 0, 12, 8, 0)) vreg = VGIC_IAR0;
+      else if (syskey == sysreg_key(3, 0, 12, 8, 1)) vreg = VGIC_EOIR0;
+      else if (syskey == sysreg_key(3, 0, 12, 8, 2)) vreg = VGIC_HPPIR0;
+      else if (syskey == sysreg_key(3, 0, 12, 8, 3)) vreg = VGIC_BPR0;
+      else if (syskey == sysreg_key(3, 0, 12, 8, 4)) vreg = VGIC_AP0R0;
+      else if (syskey == sysreg_key(3, 0, 12, 9, 0)) vreg = VGIC_AP1R0;
+      if (vreg != VGIC_NONE && s.sys_mode) {
+        if (s.vgic_done && s.vgic_pc == cur_pc) {
+          bool done_write = s.vgic_write != 0;
+          s.vgic_done = 0;
+          if (!done_write) write_gpr(s, rt, s.vgic_rdata, false, true);
+          return true;
+        }
+        s.pc = cur_pc;
+        s.vgic_write = L ? 0u : 1u;
+        s.vgic_reg = vreg;
+        s.vgic_val = L ? 0ULL : read_gpr(s, rt, false, true);
+        s.vgic_pc = cur_pc;
+        s.vgic_done = 0;
+        s.trap = TRAP_VGIC;
+        return false;
+      }
     }
     if (syskey == sysreg_key(3, 3, 0, 0, 1)) { // CTR_EL0
       if (L) write_gpr(s, rt, 0x84448004ULL, false, true);

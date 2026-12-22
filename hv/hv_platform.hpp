@@ -78,7 +78,7 @@ inline std::vector<uint8_t> build_dtb(Machine& m, uint64_t ram_size, uint64_t dt
     f.begin_node(cpuname);
     f.prop_string("device_type", "cpu");
     f.prop_string("compatible", "arm,cortex-a72");
-    f.prop_u32("reg", (uint32_t)i);
+    f.prop_u32("reg", gpuvm_mpidr_aff((uint32_t)i));
     f.prop_string("enable-method", "psci");
     f.end_node();
   }
@@ -99,15 +99,15 @@ inline std::vector<uint8_t> build_dtb(Machine& m, uint64_t ram_size, uint64_t dt
   f.end_node();
 
   f.begin_node("interrupt-controller@8000000");
-  f.prop_string("compatible", "arm,cortex-a15-gic");
+  f.prop_string("compatible", "arm,gic-v3");
   f.prop_u32("#interrupt-cells", 3);
   f.prop_empty("interrupt-controller");
+  uint64_t redist_size = GPUVM_GICR_STRIDE * (uint64_t)(cpu_count > 0 ? cpu_count : 1);
   f.prop_u32s("reg", {0u, (uint32_t)GPUVM_GICD_BASE, 0u, 0x10000u,
-                      0u, (uint32_t)GPUVM_GICC_BASE, 0u, 0x10000u,
-                      0u, (uint32_t)GPUVM_GICH_BASE, 0u, 0x2000u,
-                      0u, (uint32_t)GPUVM_GICV_BASE, 0u, 0x2000u});
+                      0u, (uint32_t)GPUVM_GICR_BASE,
+                      (uint32_t)(redist_size >> 32), (uint32_t)redist_size});
   f.prop_u32("phandle", 1);
-  f.prop_u32s("interrupts", {1, 9, 0xf04});
+  f.prop_u32s("interrupts", {1, 9, 4});
   f.end_node();
 
   f.begin_node("clock@0");

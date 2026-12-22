@@ -25,6 +25,8 @@ constexpr uint64_t GPUVM_GICD_BASE = 0x08000000ULL;
 constexpr uint64_t GPUVM_GICC_BASE = 0x08010000ULL;
 constexpr uint64_t GPUVM_GICH_BASE = 0x08020000ULL;
 constexpr uint64_t GPUVM_GICV_BASE = 0x08040000ULL;
+constexpr uint64_t GPUVM_GICR_BASE = 0x10000000ULL;
+constexpr uint64_t GPUVM_GICR_STRIDE = 0x20000ULL;
 constexpr uint64_t GPUVM_UART_BASE = 0x09000000ULL;
 constexpr uint64_t GPUVM_VIRTIO_BASE = 0x0a000000ULL;
 constexpr uint64_t GPUVM_VIRTIO_STRIDE = 0x200ULL;
@@ -62,11 +64,14 @@ static constexpr unsigned GIC_NWORDS = GIC_MAX_IRQ / 32;
 // Per-CPU GIC CPU-interface state (banked registers + per-CPU active/pending
 // for SGI/PPI). SPIs (IRQ 32+) are distributor-global and routed by target[].
 struct GicCpu {
-  uint32_t ctl = 0;   // GICC_CTLR
-  uint32_t pmr = 0, bpr = 0, abpr = 0;
+  uint32_t ctl = 0;   // GICC_CTLR / GICv3 IGRPEN1
+  uint32_t pmr = 0xFF, bpr = 0, abpr = 0;
   uint32_t active[GIC_NWORDS] = {};
   uint32_t pending[GIC_NWORDS] = {};  // SGI(0-15)/PPI(16-31)/delivered-SPI pending
   uint32_t level[GIC_NWORDS] = {};    // PPI(16-31) private level
+  // GICv3 CPU interface state.
+  uint32_t icc_ctlr = (4u << 8) | (1u << 11); // 5 priority bits, ID bits
+  uint32_t sre = 1, igrpen1 = 0, igrpen0 = 0;
 };
 
 struct Gic {
@@ -78,10 +83,19 @@ struct Gic {
   uint32_t config[GIC_MAX_IRQ / 16] = {};
   uint32_t spi_level[GIC_NWORDS] = {};  // SPI(32+) shared level
   uint32_t spi_pending[GIC_NWORDS] = {};// SPI(32+) shared pending
+  // GICv3 state.
+  bool v3 = false;
+  uint32_t dist_ctlr = 0;
+  std::vector<uint32_t> route;     // GICD_IROUTER affinity for SPIs
+  std::vector<uint32_t> rd_waker;  // GICR_WAKER
+  std::vector<uint32_t> rd_ctlr;   // GICR_CTLR
   std::vector<GicCpu> cpus;
 
   void set_cpu_count(unsigned n) {
     cpus.resize(n > 0 ? n : 1);
+    route.assign(GIC_MAX_IRQ, 0);
+    rd_waker.assign(n > 0 ? n : 1, 0);
+    rd_ctlr.assign(n > 0 ? n : 1, 0);
   }
 
   static uint32_t bit_of(unsigned irq) { return 1u << (irq & 31u); }
@@ -96,6 +110,11 @@ struct Gic {
   bool active_bit(unsigned cpu, unsigned irq) const { return (cpus[cpu].active[irq >> 5] & bit_of(irq)) != 0; }
   bool pending_bit(unsigned cpu, unsigned irq) const {
     if (irq < 32) return (cpus[cpu].pending[irq >> 5] & bit_of(irq)) != 0;
+    if (v3) {
+      uint32_t t = (irq < route.size()) ? (route[irq] & 0x00FFFFFFu) : 0u;
+      if (gpuvm_mpidr_to_cpu(t) != cpu) return false;
+      return (spi_pending[irq >> 5] & bit_of(irq)) != 0;
+    }
     uint8_t t = target[irq];
     if (t == 0) t = 1;  // default: route to CPU 0
     if ((t & (1u << cpu)) == 0) return false;
@@ -164,6 +183,8 @@ struct Gic {
 
   bool has_pending(unsigned cpu) const { return highest_pending(cpu) != 1023; }
 
+  unsigned m_cpu_count_for_gic() const { return (unsigned)cpus.size(); }
+
   uint32_t ack(unsigned cpu) {
     int irq = highest_pending(cpu);
     if (irq == 1023 || cpu >= cpus.size()) return 1023u;
@@ -190,10 +211,235 @@ struct Gic {
 
   void deactivate(unsigned cpu, unsigned irq) {
     if (irq >= GIC_MAX_IRQ || cpu >= cpus.size()) return;
-    cpus[cpu].active[irq >> 5] &= ~bit_of(irq);
+    GicCpu& c = cpus[cpu];
+    c.active[irq >> 5] &= ~bit_of(irq);
+    if (irq < 32) {
+      if (c.level[irq >> 5] & bit_of(irq)) c.pending[irq >> 5] |= bit_of(irq);
+    } else if (spi_level[irq >> 5] & bit_of(irq)) {
+      spi_pending[irq >> 5] |= bit_of(irq);
+    }
   }
 
-  uint32_t read_dist(uint64_t off, unsigned size, unsigned cpu) {
+  // ---------- GICv3 distributor / redistributor / CPU interface ----------
+  uint64_t read_dist_v3(uint64_t off, unsigned size, unsigned cpu) {
+    (void)cpu;
+    if (off == 0x0000) return dist_ctlr;
+    if (off == 0x0004) return (uint64_t)((GIC_NWORDS - 1) | (0u << 5));
+    if (off == 0x0008) return 0x0100043Bu; // GICD_IIDR
+    if (off >= 0x0080 && off < 0x0080 + GIC_NWORDS * 4) return group[(off - 0x0080) / 4];
+    if (off >= 0x0100 && off < 0x0100 + GIC_NWORDS * 4) return enabled[(off - 0x0100) / 4];
+    if (off >= 0x0180 && off < 0x0180 + GIC_NWORDS * 4) return enabled[(off - 0x0180) / 4];
+    if (off >= 0x0200 && off < 0x0200 + GIC_NWORDS * 4) return spi_pending[(off - 0x0200) / 4];
+    if (off >= 0x0280 && off < 0x0280 + GIC_NWORDS * 4) return spi_pending[(off - 0x0280) / 4];
+    if (off >= 0x0300 && off < 0x0300 + GIC_NWORDS * 4) return 0;
+    if (off >= 0x0380 && off < 0x0380 + GIC_NWORDS * 4) return 0;
+    if (off >= 0x0400 && off < 0x0400 + GIC_MAX_IRQ) {
+      uint64_t idx = off - 0x0400, v = 0;
+      for (unsigned i = 0; i < size && idx + i < GIC_MAX_IRQ; ++i)
+        v |= (uint64_t)priority[idx + i] << (8 * i);
+      return v;
+    }
+    if (off >= 0x0C00 && off < 0x0C00 + (GIC_MAX_IRQ / 16) * 4) {
+      // ICFGR0 (32-bit per 16 IRQs).
+      uint64_t idx = off - 0x0C00;
+      return config[idx / 4];
+    }
+    if (off >= 0x0D00 && off < 0x0D00 + GIC_NWORDS * 4) return group[(off - 0x0D00) / 4];
+    if (off >= 0x6000 && off < 0x6000 + GIC_MAX_IRQ * 8) {
+      uint64_t idx = (off - 0x6000) / 8;
+      if (idx < 32 || idx >= GIC_MAX_IRQ) return 0;
+      uint32_t aff = route.empty() ? 0u : route[idx];
+      return ((off & 4) == 0) ? (uint64_t)aff : 0ULL;
+    }
+    if (off == 0x0FE8 || off == 0x0FFE8) return 0x30; // PIDR2: arch rev 3
+    if (off >= 0x0FFD0 && off <= 0x0FFFC) return 0x0D; // CIDR/PIDR presence
+    return 0;
+  }
+
+  void write_dist_v3(uint64_t off, unsigned size, uint64_t val) {
+    (void)size;
+    uint32_t v = (uint32_t)val;
+    if (off == 0x0000) {
+      dist_ctlr = v;
+      ctl = (v & 0x12u) ? 3u : (v ? 1u : 0u);
+      return;
+    }
+    if (off >= 0x0080 && off < 0x0080 + GIC_NWORDS * 4) { group[(off - 0x0080) / 4] = v; return; }
+    if (off >= 0x0100 && off < 0x0100 + GIC_NWORDS * 4) { enabled[(off - 0x0100) / 4] |= v; return; }
+    if (off >= 0x0180 && off < 0x0180 + GIC_NWORDS * 4) { enabled[(off - 0x0180) / 4] &= ~v; return; }
+    if (off >= 0x0200 && off < 0x0200 + GIC_NWORDS * 4) { spi_pending[(off - 0x0200) / 4] |= v; return; }
+    if (off >= 0x0280 && off < 0x0280 + GIC_NWORDS * 4) { spi_pending[(off - 0x0280) / 4] &= ~v; return; }
+    if (off >= 0x0300 && off < 0x0300 + GIC_NWORDS * 4) return;
+    if (off >= 0x0380 && off < 0x0380 + GIC_NWORDS * 4) return;
+    if (off >= 0x0400 && off < 0x0400 + GIC_MAX_IRQ) {
+      uint64_t idx = off - 0x0400;
+      for (unsigned i = 0; i < size && idx + i < GIC_MAX_IRQ; ++i)
+        priority[idx + i] = (uint8_t)((val >> (8 * i)) & 0xFF);
+      return;
+    }
+    if (off >= 0x0C00 && off < 0x0C00 + (GIC_MAX_IRQ / 16) * 4) {
+      uint64_t idx = off - 0x0C00;
+      config[idx / 4] = v;
+      return;
+    }
+    if (off >= 0x0D00 && off < 0x0D00 + GIC_NWORDS * 4) { group[(off - 0x0D00) / 4] = v; return; }
+    if (off >= 0x6000 && off < 0x6000 + GIC_MAX_IRQ * 8) {
+      uint64_t idx = (off - 0x6000) / 8;
+      if (idx < 32 || idx >= GIC_MAX_IRQ) return;
+      if ((off & 4) == 0) route[idx] = v & 0x00FFFFFFu;
+      return;
+    }
+  }
+
+  uint64_t read_rdist(uint64_t off, unsigned size, unsigned cpu) {
+    if (cpu >= cpus.size()) return 0;
+    if (off >= GPUVM_GICR_STRIDE) off %= GPUVM_GICR_STRIDE;
+    if (off >= 0x10000) {
+      uint64_t o = off - 0x10000;
+      GicCpu& c = cpus[cpu];
+      if (o == 0x0080) return group[0];
+      if (o == 0x0100) return enabled[0] | 0xFFFFFFFFu; // SGIs/PPIs always enabled
+      if (o == 0x0180) return enabled[0] | 0xFFFFFFFFu;
+      if (o == 0x0200) return c.pending[0];
+      if (o == 0x0280) return c.pending[0];
+      if (o == 0x0300) return c.active[0];
+      if (o == 0x0380) return c.active[0];
+      if (o >= 0x0400 && o < 0x0420) {
+        uint64_t idx = o - 0x0400, v = 0;
+        for (unsigned i = 0; i < size && idx + i < 32; ++i)
+          v |= (uint64_t)priority[idx + i] << (8 * i);
+        return v;
+      }
+      if (o == 0x0C00) return config[0];
+      if (o == 0x0D00) return group[0];
+      if (o == 0x0FE8 || o == 0x0FFE8) return 0x30;
+      if (o >= 0x0FFD0 && o <= 0x0FFFC) return 0x0D;
+      return 0;
+    }
+    if (off == 0x0000) return rd_ctlr[cpu];
+    if (off == 0x0004) return 0x0100043Bu;
+    if (off == 0x0008 || off == 0x000C) {
+      uint32_t aff = gpuvm_mpidr_aff(cpu);
+      uint64_t low = ((uint64_t)(cpu & 0xFFFFu) << 8) |
+                     ((cpu + 1 == cpus.size()) ? 0x10u : 0u);
+      uint64_t typer = ((uint64_t)aff << 32) | low;
+      if (size == 8) return typer;
+      return (off == 0x0008) ? (typer & 0xFFFFFFFFULL) : (typer >> 32);
+    }
+    if (off == 0x0014) {
+      uint32_t w = rd_waker[cpu];
+      return w | ((w & 2u) ? 4u : 0u);
+    }
+    if (off == 0x0010 || off == 0x0070) return 0; // PROPBASER/PENDBASER
+    if (off == 0x0FE8 || off == 0x0FFE8) return 0x30; // GICR_PIDR2 -> GICv3
+    if (off >= 0x0FFD0 && off <= 0x0FFFC) return 0x0D;
+    return 0;
+  }
+
+  void write_rdist(uint64_t off, unsigned size, uint64_t val, unsigned cpu) {
+    if (cpu >= cpus.size()) return;
+    if (off >= GPUVM_GICR_STRIDE) off %= GPUVM_GICR_STRIDE;
+    if (off >= 0x10000) {
+      uint64_t o = off - 0x10000;
+      GicCpu& c = cpus[cpu];
+      uint32_t v = (uint32_t)val;
+      if (o == 0x0080) { group[0] = v; return; }
+      if (o == 0x0100) { enabled[0] |= v; return; }
+      if (o == 0x0180) { enabled[0] &= ~v; return; }
+      if (o == 0x0200) { c.pending[0] |= v; return; }
+      if (o == 0x0280) { c.pending[0] &= ~v; return; }
+      if (o == 0x0300) { c.active[0] |= v; return; }
+      if (o == 0x0380) { c.active[0] &= ~v; return; }
+      if (o >= 0x0400 && o < 0x0420) {
+        uint64_t idx = o - 0x0400;
+        for (unsigned i = 0; i < 4 && idx + i < 32; ++i)
+          priority[idx + i] = (uint8_t)((val >> (8 * i)) & 0xFF);
+        return;
+      }
+      if (o == 0x0C00) { config[0] = v; return; }
+      if (o == 0x0D00) { group[0] = v; return; }
+      return;
+    }
+    if (off == 0x0000) { rd_ctlr[cpu] = (uint32_t)val; return; }
+    if (off == 0x0014) { rd_waker[cpu] = (uint32_t)val & 2u; return; }
+    if (off == 0x0010 || off == 0x0070) return;
+  }
+
+  void send_sgi1r(uint64_t val) {
+    uint32_t intid = (uint32_t)((val >> 24) & 0xFu);
+    if (intid >= 16) return;
+    bool irm = ((val >> 40) & 1u) != 0;
+    if (irm) {
+      for (unsigned c = 1; c < cpus.size(); ++c) send_sgi(c, intid);
+      return;
+    }
+    uint32_t list = (uint32_t)(val & 0xFFFFu);
+    uint32_t aff = (uint32_t)(((val >> 16) & 0xFFu) << 8) |
+                   (uint32_t)(((val >> 32) & 0xFFu) << 16) |
+                   (uint32_t)(((val >> 48) & 0xFFu) << 24);
+    for (unsigned n = 0; n < 16; ++n) {
+      if (!(list & (1u << n))) continue;
+      uint32_t a = aff | n;
+      unsigned cpu = gpuvm_mpidr_to_cpu(a);
+      if (cpu < cpus.size()) send_sgi(cpu, intid);
+    }
+  }
+
+  // Host-side handler for trapped ICC_*_EL1 accesses.
+  void icc_access(unsigned cpu, uint32_t reg, bool write, uint64_t val, uint64_t& out) {
+    out = 0;
+    if (cpu >= cpus.size()) return;
+    GicCpu& c = cpus[cpu];
+    switch (reg) {
+      case VGIC_PMR: if (write) c.pmr = (uint32_t)val & 0xFFu; else out = c.pmr; break;
+      case VGIC_BPR1: if (write) c.bpr = (uint32_t)val & 7u; else out = c.bpr; break;
+      case VGIC_BPR0: if (write) c.abpr = (uint32_t)val & 7u; else out = c.abpr; break;
+      case VGIC_CTLR:
+        if (write) c.icc_ctlr = ((uint32_t)val & 0xFFFFu) | (4u << 8) | (1u << 11);
+        else out = c.icc_ctlr;
+        break;
+      case VGIC_SRE: if (write) c.sre = (uint32_t)val & 7u; else out = c.sre; break;
+      case VGIC_IGRPEN1:
+        if (write) { c.igrpen1 = (uint32_t)val & 1u; c.ctl = c.igrpen1 ? 3u : 0u; }
+        else out = c.igrpen1;
+        break;
+      case VGIC_IGRPEN0:
+        if (write) { c.igrpen0 = (uint32_t)val & 1u; if (c.igrpen0) c.ctl |= 1u; }
+        else out = c.igrpen0;
+        break;
+      case VGIC_IAR1: case VGIC_IAR0:
+        if (write) out = 0; else out = ack(cpu);
+        break;
+      case VGIC_EOIR1: case VGIC_EOIR0:
+        if (write) {
+          // With EOImode=1, EOIR only drops priority; DIR deactivates.
+          if ((c.icc_ctlr & 2u) == 0) eoi(cpu, (unsigned)(val & 0xFFFFFFu));
+        }
+        out = 0;
+        break;
+      case VGIC_DIR:
+        if (write) deactivate(cpu, (unsigned)(val & 0xFFFFFFu));
+        out = 0;
+        break;
+      case VGIC_HPPIR1: case VGIC_HPPIR0:
+        out = (uint64_t)highest_pending(cpu);
+        break;
+      case VGIC_RPR: out = 0xFF; break;
+      case VGIC_AP0R0: case VGIC_AP1R0: out = 0; break;
+      case VGIC_SGI1R: case VGIC_ASGI1R: case VGIC_SGI0R:
+        if (write) {
+          if (smp_active_hint()) send_sgi1r(val);
+        }
+        out = 0;
+        break;
+      default: out = 0; break;
+    }
+  }
+  // SGI sends always go through host; helper kept simple.
+  bool smp_active_hint() const { return true; }
+
+  uint64_t read_dist(uint64_t off, unsigned size, unsigned cpu) {
+    if (v3) return read_dist_v3(off, size, cpu);
     if (off < 0x1000) {
       if (off == 0x000) return ctl;
       if (off == 0x004) return (uint32_t)((GIC_NWORDS - 1) | ((cpus.size() - 1) << 5));
@@ -239,7 +485,9 @@ struct Gic {
     return 0;
   }
 
-  void write_dist(uint64_t off, unsigned size, uint32_t val) {
+  void write_dist(uint64_t off, unsigned size, uint64_t val64) {
+    if (v3) { write_dist_v3(off, size, val64); return; }
+    uint32_t val = (uint32_t)val64;
     (void)size;
     if (off >= 0x1000) return;
     if (off == 0x000) { ctl = val & 3u; return; }
@@ -596,6 +844,13 @@ struct Machine {
       val = gic.read_dist(pa - GPUVM_GICD_BASE, size, (unsigned)cpu);
       return true;
     }
+    if (pa >= GPUVM_GICR_BASE &&
+        pa < GPUVM_GICR_BASE + GPUVM_GICR_STRIDE * (uint64_t)gic.cpus.size()) {
+      uint64_t rel = pa - GPUVM_GICR_BASE;
+      unsigned c = (unsigned)(rel / GPUVM_GICR_STRIDE);
+      val = gic.read_rdist(rel % GPUVM_GICR_STRIDE, size, c);
+      return true;
+    }
     if (pa >= GPUVM_GICC_BASE && pa < GPUVM_GICC_BASE + 0x10000) {
       val = gic.read_cpu(cpu, pa - GPUVM_GICC_BASE, size);
       return true;
@@ -623,7 +878,14 @@ struct Machine {
 
   bool mmio_write(int cpu, uint64_t pa, unsigned size, uint64_t val) {
     if (pa >= GPUVM_GICD_BASE && pa < GPUVM_GICD_BASE + 0x10000) {
-      gic.write_dist(pa - GPUVM_GICD_BASE, size, (uint32_t)val);
+      gic.write_dist(pa - GPUVM_GICD_BASE, size, val);
+      return true;
+    }
+    if (pa >= GPUVM_GICR_BASE &&
+        pa < GPUVM_GICR_BASE + GPUVM_GICR_STRIDE * (uint64_t)gic.cpus.size()) {
+      uint64_t rel = pa - GPUVM_GICR_BASE;
+      unsigned c = (unsigned)(rel / GPUVM_GICR_STRIDE);
+      gic.write_rdist(rel % GPUVM_GICR_STRIDE, size, val, c);
       return true;
     }
     if (pa >= GPUVM_GICC_BASE && pa < GPUVM_GICC_BASE + 0x10000) {
