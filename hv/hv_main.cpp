@@ -116,6 +116,17 @@ int main(int argc, char** argv) {
     curCpu = (cpu + 1) % opt.vcpus;
     A64State& s = vm.vcpu(cpu);
 
+    if (s.wfi_wait) {
+      vm.tick_events(cpu, steps);
+      if (s.irq_line) {
+        s.wfi_wait = 0;
+        s.pc += 4;
+      } else {
+        usleep(100);
+        continue;
+      }
+    }
+
     if ((steps & 0x3FFu) == 0) {
       vm.tick_events(cpu, steps);
       if (cpu == 0 && stdinOpen) {

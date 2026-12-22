@@ -70,10 +70,15 @@ struct A64State {
   uint64_t ram_base;
   uint64_t ram_size;
   uint8_t* dirty_map;
-  // Local exclusive monitor (single vCPU); LDXR/STXR and CLREX use this.
+  // Exclusive monitor; LDXR/STXR and CLREX use this. Shared memory is checked
+  // against the value observed by the load (works across emulated vCPUs).
   uint64_t excl_addr;
   uint32_t excl_valid;
   uint32_t excl_size;
+  uint64_t excl_val;
+  uint64_t excl_val2;
+  // 1 = vCPU is halted on WFI and must not be scheduled until an IRQ arrives.
+  uint32_t wfi_wait;
   // 32 x 128-bit FP/SIMD registers (scalar subset uses vlo; Q uses vhi too).
   uint64_t vlo[32];
   uint64_t vhi[32];
@@ -193,6 +198,9 @@ GPUVM_HD void a64_init(A64State& s) {
   s.excl_addr = 0;
   s.excl_valid = 0;
   s.excl_size = 0;
+  s.excl_val = 0;
+  s.excl_val2 = 0;
+  s.wfi_wait = 0;
   for (int i = 0; i < 32; ++i) {
     s.vlo[i] = 0;
     s.vhi[i] = 0;
@@ -3586,8 +3594,11 @@ GPUVM_HD bool a64_step(A64State& s) {
     s.sp_sel = (uint32_t)((inst >> 8) & 1u);
     return true;
   }
-  // WFI / WFE trap to the host so it can inject timer/device interrupts.
-  if (s.sys_mode && (inst == 0xD503207Fu || inst == 0xD503205Fu)) {
+  // WFI traps to the host so it can inject timer/device interrupts and park
+  // the vCPU. WFE is a spin-wait hint: Linux uses it (with IRQs masked) in
+  // compare-wait/spinlock loops, so it must retire as a no-op instead of
+  // parking the vCPU (parking there deadlocks SMP).
+  if (s.sys_mode && inst == 0xD503207Fu) {
     s.pc = cur_pc;
     s.trap = TRAP_WFI;
     return false;
@@ -3928,10 +3939,20 @@ GPUVM_HD bool a64_step(A64State& s) {
         s.excl_valid = 1;
         s.excl_addr = base;
         s.excl_size = total;
+        s.excl_val = v1 & mask;
+        s.excl_val2 = v2 & mask;
       } else {
         uint64_t v1 = read_gpr(s, rt, false, size == 3) & mask;
         uint64_t v2 = read_gpr(s, rt2, false, size == 3) & mask;
         bool ok = (s.excl_valid != 0) && (s.excl_addr == base) && (s.excl_size == total);
+        if (ok) {
+          uint64_t c1 = 0, c2 = 0;
+          if (!mem_read(s, base, nbytes, c1) ||
+              !mem_read(s, base + nbytes, nbytes, c2)) {
+            GV_FAULT(base);
+          }
+          ok = ((c1 & mask) == s.excl_val) && ((c2 & mask) == s.excl_val2);
+        }
         if (ok) {
           if (!mem_write(s, base, nbytes, v1) ||
               !mem_write(s, base + nbytes, nbytes, v2)) {
@@ -3954,11 +3975,17 @@ GPUVM_HD bool a64_step(A64State& s) {
         s.excl_valid = 1;
         s.excl_addr = addr;
         s.excl_size = nbytes;
+        s.excl_val = res;
       }
     } else {
       uint64_t v = read_gpr(s, rt, false, size == 3);
       if (!o2) {
         bool ok = (s.excl_valid != 0) && (s.excl_addr == addr) && (s.excl_size == nbytes);
+        if (ok) {
+          uint64_t cur = 0;
+          if (!mem_read(s, addr, nbytes, cur)) GV_FAULT(addr);
+          ok = ((cur & ones(nbytes * 8)) == s.excl_val);
+        }
         if (ok) {
           if (!mem_write(s, addr, nbytes, v)) GV_FAULT(addr);
         }

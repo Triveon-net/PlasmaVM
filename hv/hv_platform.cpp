@@ -58,6 +58,13 @@ int HvVm::init() {
   m.uart.output = !opt.quietUart;
 
   if (opt.vcpus < 1) opt.vcpus = 1;
+  // GICv2 has an 8-bit CPU target field and supports at most 8 CPU
+  // interfaces. Advertising more makes Linux try to online CPUs whose IPIs
+  // can never be routed, hanging SMP bringup in synchronize_rcu.
+  if (opt.vcpus > 8) {
+    fprintf(stderr, "hv: GICv2 supports at most 8 vCPUs, clamping %d -> 8\n", opt.vcpus);
+    opt.vcpus = 8;
+  }
   m.cpu_count = opt.vcpus;
   m.gic.set_cpu_count((unsigned)opt.vcpus);
   extra.resize((size_t)(opt.vcpus > 1 ? opt.vcpus - 1 : 0));
@@ -183,6 +190,8 @@ bool HvVm::psci(A64State& cs) {
       case 1: ret = 0; break;            // CPU_SUSPEND (idle, treated as no-op)
       case 2: {                          // CPU_OFF (self)
         cs.running = 0;
+        cs.wfi_wait = 0;
+        cs.trap = TRAP_NONE;
         ret = 0;
         break;
       }
@@ -199,6 +208,7 @@ bool HvVm::psci(A64State& cs) {
           st.pc = cs.x[2];
           st.x[0] = cs.x[3];
           st.trap = TRAP_NONE;
+          st.wfi_wait = 0;
           st.running = 1;
           ret = 0;
         }
@@ -241,7 +251,7 @@ void HvVm::tick_events(int cpu, uint64_t step_phase) {
   uint64_t ns = hv_now_ns() - t0;
   m.update_timer(vcpu(cpu), cpu, ns);
 #ifdef GPUVM_HAVE_SLIRP
-  if (slirp && cpu == 0 && (step_phase & 0xFFFu) == 0) slirp->tick();
+  if (slirp && cpu == 0) slirp->tick();
 #else
   (void)step_phase;
 #endif
@@ -279,9 +289,9 @@ bool HvVm::handle_trap(int cpu) {
     if (wfiCount < 4 && verbose_trap_log) {
       uint64_t ns = hv_now_ns() - t0;
       fprintf(stderr,
-              "hv: WFI pc=0x%llx el=%u daif=0x%x irq_line=%u gic_pend=%d ctl=%u "
+              "hv: WFI cpu=%d pc=0x%llx el=%u daif=0x%x irq_line=%u gic_pend=%d ctl=%u "
               "cval=%llu ctl_p=%u cval_v=%llu now_ns=%llu exc=%llu undef=%llu uart=%zu\n",
-              (unsigned long long)s.pc, s.el, s.daif, s.irq_line,
+              cpu, (unsigned long long)s.pc, s.el, s.daif, s.irq_line,
               m.gic.has_pending((unsigned)cpu) ? 1 : 0, s.cntp_ctl_el0,
               (unsigned long long)s.cntp_cval_el0, s.cntv_ctl_el0,
               (unsigned long long)s.cntv_cval_el0, (unsigned long long)ns,
@@ -290,10 +300,18 @@ bool HvVm::handle_trap(int cpu) {
     }
     ++wfiCount;
     s.trap = TRAP_NONE;
-    s.pc += 4; // retire WFI (wakeup is modeled at instruction boundaries)
     tick_events(cpu, 0x1000u);
-    if (!s.irq_line) {
-      usleep(200);
+    if (s.irq_line || m.gic.has_pending((unsigned)cpu)) {
+      // An interrupt is pending: WFI completes and execution continues at
+      // the next instruction (the IRQ itself is delivered at the next step
+      // boundary, with ELR set to pc after the WFI).
+      s.wfi_wait = 0;
+      s.pc += 4;
+    } else {
+      // No event pending: park the vCPU at the WFI until the host raises an
+      // interrupt. It is excluded from GPU launches meanwhile, so idle
+      // secondary CPUs cost neither GPU time nor synthetic boot latency.
+      s.wfi_wait = 1;
     }
     return true;
   }

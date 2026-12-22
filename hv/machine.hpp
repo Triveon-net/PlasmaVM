@@ -133,12 +133,14 @@ struct Gic {
     }
   }
 
-  // Raise an SGI (IPI) to a specific CPU.
+  // Raise an SGI (IPI) to a specific CPU. Pending is independent of active:
+  // a second SGI with the same ID arriving while one is active must be taken
+  // after EOI, otherwise Linux IPIs (RCU sync, TLB shootdown) get lost.
   void send_sgi(unsigned cpu, unsigned sgi) {
     if (sgi >= 16 || cpu >= cpus.size()) return;
     GicCpu& c = cpus[cpu];
     uint32_t b = bit_of(sgi);
-    if (!(c.active[sgi >> 5] & b)) c.pending[sgi >> 5] |= b;
+    c.pending[sgi >> 5] |= b;
   }
 
   int highest_pending(unsigned cpu) const {

@@ -33,7 +33,9 @@
 __global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states,
                                                          int nvcpus, uint64_t slice,
                                                          uint64_t* steps_done,
-                                                         uint64_t* trace_pc) {
+                                                         uint64_t* trace_pc,
+                                                         volatile unsigned* trap_flag,
+                                                         unsigned trap_seq) {
   __shared__ gpuvm::A64State sh;
   int idx = blockIdx.x;
   if (idx >= nvcpus || threadIdx.x != 0) return;
@@ -67,6 +69,9 @@ __global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states
   uint64_t prof_acc = 0;
 #endif
   while (steps < slice) {
+    // Stop early when another vCPU trapped: the host has to service its
+    // MMIO/IPI/timer trap now, not after this whole slice.
+    if ((steps & 31u) == 0u && *trap_flag == trap_seq) break;
 #if defined(GPUVM_PROFILE)
     uint64_t _t0 = clock64();
 #endif
@@ -75,7 +80,10 @@ __global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states
     prof_acc += clock64() - _t0;
 #endif
     ++steps;
-    if (!cont) break;
+    if (!cont) {
+      if (sh.trap != gpuvm::TRAP_NONE) *trap_flag = trap_seq;
+      break;
+    }
   }
 #if defined(GPUVM_PROFILE)
   sh.prof_total_cycles += prof_acc;
@@ -213,8 +221,12 @@ int main(int argc, char** argv) {
   gpuvm::A64State* deviceStates = nullptr;
   uint64_t* deviceSteps = nullptr;
   uint64_t* deviceTrace = nullptr;
+  volatile unsigned* deviceTrapFlag = nullptr;
   CUDA_CHECK(cudaMalloc((void**)&deviceStates, (size_t)nvcpus * sizeof(gpuvm::A64State)));
   CUDA_CHECK(cudaMalloc((void**)&deviceSteps, (size_t)nvcpus * sizeof(uint64_t)));
+  CUDA_CHECK(cudaMalloc((void**)&deviceTrapFlag, sizeof(unsigned)));
+  CUDA_CHECK(cudaMemset((void*)deviceTrapFlag, 0, sizeof(unsigned)));
+  unsigned trapSeq = 0;
   if (getenv("GPUVM_TRACE")) {
     CUDA_CHECK(cudaMalloc((void**)&deviceTrace, 1024 * sizeof(uint64_t)));
     CUDA_CHECK(cudaMemset(deviceTrace, 0, 1024 * sizeof(uint64_t)));
@@ -273,10 +285,23 @@ int main(int argc, char** argv) {
     // Compact: only transfer/launch running vCPUs. During early boot most of a
     // large vCPU set is off (PSCI CPU_ON hasn't run yet), so copying their full
     // ~15 KB state every slice would dominate host CPU and kill throughput.
+    // Waking parked (WFI) vCPUs: if an IRQ is now pending, let WFI retire so
+    // the interrupt is delivered on the next step with ELR = WFI + 4.
+    for (int i = 0; i < nvcpus; ++i) {
+      gpuvm::A64State& st = vm.vcpu(i);
+      if (st.running && st.wfi_wait && st.irq_line) {
+        st.wfi_wait = 0;
+        st.pc += 4;
+      }
+    }
     std::vector<int> runIdx;
     runIdx.reserve((size_t)nvcpus);
-    for (int i = 0; i < nvcpus; ++i)
-      if (vm.vcpu(i).running) runIdx.push_back(i);
+    for (int i = 0; i < nvcpus; ++i) {
+      gpuvm::A64State& st = vm.vcpu(i);
+      if (!st.running) continue;
+      if (st.wfi_wait && !st.irq_line && st.trap == gpuvm::TRAP_NONE) continue;
+      runIdx.push_back(i);
+    }
     const int runCount = (int)runIdx.size();
 
     uint64_t ran = 0;
@@ -290,8 +315,14 @@ int main(int argc, char** argv) {
       CUDA_CHECK(cudaMemcpy(deviceStates, hostStates.data(),
                             (size_t)runCount * sizeof(gpuvm::A64State), cudaMemcpyHostToDevice));
 
+      ++trapSeq;
+      if (trapSeq == 0) { // wrapped; reset flag and start over
+        CUDA_CHECK(cudaMemset((void*)deviceTrapFlag, 0, sizeof(unsigned)));
+        trapSeq = 1;
+      }
       CUDA_CHECK(cudaEventRecord(evStart));
-      vcpu_sys_kernel<<<runCount, 32>>>(deviceStates, runCount, budget, deviceSteps, deviceTrace);
+      vcpu_sys_kernel<<<runCount, 32>>>(deviceStates, runCount, budget, deviceSteps, deviceTrace,
+                                        deviceTrapFlag, trapSeq);
       CUDA_CHECK(cudaGetLastError());
       CUDA_CHECK(cudaEventRecord(evStop));
       CUDA_CHECK(cudaStreamSynchronize(0));
@@ -359,6 +390,15 @@ int main(int argc, char** argv) {
               (unsigned long long)vm.s.exc_last_far, vm.s.undef_inst,
               (unsigned long long)vm.s.undef_pc,
               (unsigned long long)vm.s.sysreg_unknown_count);
+      if (getenv("GPUVM_CPUDBG")) {
+        fprintf(stderr, "gpuvm-sys: vcpus:");
+        for (int i = 0; i < nvcpus; ++i) {
+          const gpuvm::A64State& st = vm.vcpu(i);
+          fprintf(stderr, " [%d r=%u w=%u irq=%u t=%u pc=0x%llx]", i, st.running,
+                  st.wfi_wait, st.irq_line, st.trap, (unsigned long long)st.pc);
+        }
+        fprintf(stderr, "\n");
+      }
       lastTelemetry = nowWall;
       lastTelemetrySteps = totalSteps;
       lastTelemetryKernelMs = kernelMs;

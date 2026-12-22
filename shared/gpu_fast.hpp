@@ -637,7 +637,7 @@ static __device__ __forceinline__ int fast_exec(A64State& sh, FastState<SYS>& f,
       return 1;
     }
     if ((inst & 0xFFFFF01Fu) == 0xD503201Fu) {  // hints (NOP/YIELD/SEV/WFE/WFI)
-      if (SYS && (inst == 0xD503207Fu || inst == 0xD503205Fu)) return 0;  // WFI/WFE trap
+      if (SYS && inst == 0xD503207Fu) return 0;  // WFI traps; WFE is a no-op
       FDONE();
     }
     if ((inst & 0x7C000000u) == 0x14000000u) {  // B / BL
@@ -695,6 +695,8 @@ static __device__ __forceinline__ int fast_exec(A64State& sh, FastState<SYS>& f,
   }
 
   if (op0 == 0xCu) {
+    // LSE atomics share this opcode space; leave them to the slow path.
+    if ((inst & 0x3F200C00u) == 0x38200000u) return 0;
     // Load/store register (single) and load literal.
     if ((inst & 0x3E000000u) == 0x38000000u) {
       uint32_t size = (inst >> 30) & 3u;
