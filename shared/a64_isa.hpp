@@ -1998,6 +1998,16 @@ GPUVM_HD bool a64_step(A64State& s) {
     }
   }
 
+  // FMOV between GPR and the top half of a Q register (d[1]).
+  if ((inst & 0xFFE0FC00u) == 0x9EA00000u) {
+    bool to_fp = ((inst >> 16) & 1u) != 0;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rd = inst & 0x1Fu;
+    if (to_fp) s.vhi[rd] = read_gpr(s, rn, false, true);
+    else write_gpr(s, rd, s.vhi[rn], false, true);
+    return true;
+  }
+
   // FMOV between GPR and FP scalar registers.
   if ((inst & 0x7F3E0000u) == 0x1E260000u &&
       (((inst >> 31) & 1u) == (((inst >> 22) & 1u)))) {
@@ -2544,6 +2554,121 @@ GPUVM_HD bool a64_step(A64State& s) {
     return true;
   }
 
+  // AdvSIMD scalar three same (floating point subset).
+  if ((inst & 0xDF200400u) == 0x5E200400u) {
+    uint32_t rd = inst & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t rm = (inst >> 16) & 0x1Fu;
+    uint32_t opcode = (inst >> 11) & 0x1Fu;
+    uint32_t size = (inst >> 22) & 3u;
+    bool u = ((inst >> 29) & 1u) != 0;
+    if (opcode < 0x18u) {
+      GV_UNDEF(); // scalar integer 3-same ops are not needed yet
+    }
+    uint32_t fpop = opcode | (((size >> 1) & 1u) << 5) | (u ? 0x40u : 0u);
+    bool is_d = (size & 1u) != 0;
+    bool is_cmp = (fpop == 0x1cu || fpop == 0x5cu || fpop == 0x7cu ||
+                   fpop == 0x5du || fpop == 0x7du);
+    if (is_cmp) {
+      double a = is_d ? read_fp_d(s, rn) : (double)read_fp_s(s, rn);
+      double b = is_d ? read_fp_d(s, rm) : (double)read_fp_s(s, rm);
+      bool r;
+      if (fpop == 0x1cu) r = (a == b);
+      else if (fpop == 0x5cu) r = (a >= b);
+      else if (fpop == 0x7cu) r = (a > b);
+      else if (fpop == 0x5du) r = (GPUVM_FP_FABS(a) >= GPUVM_FP_FABS(b));
+      else r = (GPUVM_FP_FABS(a) > GPUVM_FP_FABS(b));
+      uint64_t mask = r ? (is_d ? ~0ULL : 0xFFFFFFFFULL) : 0ULL;
+      s.vlo[rd] = mask;
+      s.vhi[rd] = 0;
+      return true;
+    }
+    double a = is_d ? read_fp_d(s, rn) : (double)read_fp_s(s, rn);
+    double b = is_d ? read_fp_d(s, rm) : (double)read_fp_s(s, rm);
+    double res;
+    if (fpop == 0x1bu) { // FMULX
+      bool az = (a == 0.0), bz = (b == 0.0);
+      bool ai = (a > 1e308 || a < -1e308);
+      bool bi = (b > 1e308 || b < -1e308);
+      if ((az && bi) || (ai && bz)) {
+        uint64_t sb = (is_d ? (s.vlo[rn] >> 63) : (s.vlo[rn] >> 31)) ^
+                      (is_d ? (s.vlo[rm] >> 63) : (s.vlo[rm] >> 31));
+        res = sb ? -2.0 : 2.0;
+      } else {
+        res = a * b;
+      }
+    } else if (fpop == 0x1fu) { // FRECPS
+      res = 2.0 - a * b;
+    } else if (fpop == 0x3fu) { // FRSQRTS
+      res = (3.0 - a * b) / 2.0;
+    } else if (fpop == 0x7au) { // FABD
+      res = GPUVM_FP_FABS(a - b);
+    } else {
+      GV_UNDEF();
+    }
+    if (is_d) write_fp_d(s, rd, res);
+    else write_fp_s(s, rd, (float)res);
+    return true;
+  }
+
+  // AdvSIMD scalar shift by immediate (64-bit element forms).
+  if ((inst & 0xDF800400u) == 0x5F000400u) {
+    uint32_t rd = inst & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t opcode = (inst >> 11) & 0x1Fu;
+    uint32_t immb = (inst >> 16) & 7u;
+    uint32_t immh = (inst >> 19) & 0xFu;
+    bool is_u = ((inst >> 29) & 1u) != 0;
+    if (immh == 0 || !(immh & 8u)) GV_UNDEF();
+    unsigned immhb = (immh << 3) | immb;
+    uint64_t a = s.vlo[rn];
+    if (opcode == 0x00u || opcode == 0x02u || opcode == 0x04u ||
+        opcode == 0x06u || opcode == 0x08u) {
+      unsigned shift = 128u - immhb; // 1..64
+      uint64_t d = s.vlo[rd];
+      bool acc = (opcode == 0x02u || opcode == 0x06u);
+      bool round = (opcode == 0x04u || opcode == 0x06u);
+      bool insert = (opcode == 0x08u);
+      if (insert) {
+        if (shift < 64u) {
+          uint64_t lowmask = (shift == 0u) ? ~0ULL : (ones(shift));
+          s.vlo[rd] = (d & lowmask) | ((a >> shift) & ~lowmask);
+        }
+      } else {
+        uint64_t r;
+        if (is_u) {
+          unsigned __int128 sum = (unsigned __int128)a;
+          if (round) sum += ((unsigned __int128)1) << (shift - 1u);
+          unsigned __int128 q = sum >> shift;
+          r = (uint64_t)q;
+        } else {
+          __int128 sa = (__int128)(int64_t)a;
+          if (round) sa += ((__int128)1) << (shift - 1u);
+          r = (uint64_t)(sa >> shift);
+        }
+        if (acc) r += d;
+        s.vlo[rd] = r;
+      }
+    } else if (opcode == 0x0au) { // SHL / SLI
+      unsigned shift = immhb - 64u;
+      uint64_t d = s.vlo[rd];
+      if (is_u) { // SLI
+        if (shift == 0u) {
+          s.vlo[rd] = a;
+        } else if (shift < 64u) {
+          uint64_t keep = ones(shift);
+          s.vlo[rd] = (d & keep) | (a << shift);
+        }
+      } else {
+        s.vlo[rd] = (shift >= 64u) ? 0ULL : (a << shift);
+      }
+    } else {
+      GV_UNDEF();
+    }
+    s.vhi[rd] = 0;
+    return true;
+  }
+
   // AdvSIMD scalar two-register miscellaneous (64-bit integer + FP subset).
   if ((inst & 0xDF3E0C00u) == 0x5E200800u) {
     uint32_t size = (inst >> 22) & 3u;
@@ -2937,6 +3062,23 @@ GPUVM_HD bool a64_step(A64State& s) {
     unsigned out_bits = (opcode == 0x03u) ? (bits * 2u) : bits;
     if (out_bits < 64u) res &= ones(out_bits);
     s.vlo[rd] = res;
+    s.vhi[rd] = 0;
+    return true;
+  }
+
+  // AdvSIMD scalar copy: DUP (element) into a scalar FP register.
+  if ((inst & 0xFF80FC00u) == 0x5E000400u) {
+    uint32_t rd = inst & 0x1Fu;
+    uint32_t rn = (inst >> 5) & 0x1Fu;
+    uint32_t imm5 = (inst >> 16) & 0x1Fu;
+    if (imm5 == 0) GV_UNDEF();
+    unsigned size = ctz32_g(imm5);
+    if (size > 3u) GV_UNDEF();
+    unsigned bits = 8u << size;
+    unsigned index = imm5 >> (1u + size);
+    if (index >= 128u / bits) GV_UNDEF();
+    uint64_t v = vec_get_lane(s, rn, index, bits);
+    s.vlo[rd] = v & ones(bits);
     s.vhi[rd] = 0;
     return true;
   }

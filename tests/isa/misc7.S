@@ -101,10 +101,58 @@ _start:
     mov v5.16b, v0.16b
     uqxtn v5.4h, v5.4s
     str d5, [sp, #192]
+    // [200] scalar DUP (element): mov s0, v1.s[2]
+    mov s0, v1.s[2]
+    str s0, [sp, #200]
+    str wzr, [sp, #204]
+    // [208] scalar DUP d: mov d0, v0.d[1]
+    mov d0, v0.d[1]
+    str d0, [sp, #208]
+    // [216] scalar DUP h: mov h0, v1.h[5]
+    str xzr, [sp, #216]
+    mov h0, v1.h[5]
+    str h0, [sp, #216]
+    // [224] scalar DUP b: mov b0, v0.b[7]
+    str xzr, [sp, #224]
+    mov b0, v0.b[7]
+    str b0, [sp, #224]
+    // [232] spare zero slot
+    str xzr, [sp, #232]
+    // [240] scalar FABD double: |2.5 - 4.0| = 1.5
+    ldr d1, c_2p5
+    ldr d2, c_4
+    fabd d0, d1, d2
+    str d0, [sp, #240]
+    // [248] scalar FABD single: |1.0 - 3.0| = 2.0
+    fmov s0, #1.0
+    fmov s1, #3.0
+    fabd s2, s0, s1
+    str s2, [sp, #248]
+    str wzr, [sp, #252]
+    // [256] fmov v0.d[1], x3 (keep lower d lane)
+    ldr q0, [sp, #400]
+    ldr x3, c_hi64
+    fmov v0.d[1], x3
+    str q0, [sp, #256]
+    // [272] ushr d0, d1, #32
+    ldr x4, c_shift
+    fmov d1, x4
+    ushr d0, d1, #32
+    str d0, [sp, #272]
+    // [280] sshr d0, d1, #32 (negative input)
+    ldr x4, c_negshift
+    fmov d1, x4
+    sshr d0, d1, #32
+    str d0, [sp, #280]
+    // [288] shl d0, d1, #32
+    ldr x4, c_shift
+    fmov d1, x4
+    shl d0, d1, #32
+    str d0, [sp, #288]
 
     mov x0, #1
     mov x1, sp
-    mov x2, #200
+    mov x2, #296
     mov x8, #64
     svc #0
 
@@ -126,3 +174,6 @@ src_q0_hi: .quad 0x00011170ffffffff
 //   300 (0x012c), -300 (0xfed4), 127 (0x007f), 128 (0x0080), 255 (0x00ff)
 src_q1_lo: .quad 0x012cffff00c8ff38
 src_q1_hi: .quad 0x00ff0080007ffed4
+c_hi64:    .quad 0x1122334455667788
+c_shift:   .quad 0x00009c40ffff63c0
+c_negshift: .quad 0xffffffff00009c40

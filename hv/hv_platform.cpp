@@ -1,5 +1,6 @@
 // Implementation of the shared host-side VM platform (see hv_platform.hpp).
 #include "hv_platform.hpp"
+#include <ctime>
 #ifdef GPUVM_HAVE_SLIRP
 #include "net_slirp.hpp"
 #endif
@@ -96,6 +97,11 @@ int HvVm::init() {
   if (!opt.bootargsSet) {
     opt.bootargs = "console=ttyAMA0,115200 earlycon=pl011,0x09000000 loglevel=7 panic=-1";
     if (!opt.diskPath.empty()) opt.bootargs += " root=/dev/vda rw rootwait";
+  }
+  if (opt.bootargs.find("gpuvm.wallclock=") == std::string::npos) {
+    char wc[64];
+    snprintf(wc, sizeof wc, " gpuvm.wallclock=%lld", (long long)time(nullptr));
+    opt.bootargs += wc;
   }
 
   std::vector<uint8_t> dtb = build_dtb(m, opt.ramSize, dtbAddr, initrdAddr, initrdEnd, opt.bootargs);
