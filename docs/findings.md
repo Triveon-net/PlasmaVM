@@ -76,8 +76,12 @@ Two host runners use it:
 - virtio-net via libslirp: DHCP lease `10.0.2.15/24`, gateway `10.0.2.2`,
   DNS `10.0.2.3`; DNS resolution, TCP, HTTP and SSH host forwarding work.
 - Wall clock is injected by the hypervisor through `gpuvm.wallclock=<epoch>` in
-  bootargs and applied by the initramfs (no RTC device needed).
-- Shutdown/reboot go through PSCI SYSTEM_OFF/SYSTEM_RESET.
+  bootargs and applied by the initramfs (no RTC device needed); `date` in the guest
+  matches host UTC.
+- Power management goes through PSCI SYSTEM_OFF/SYSTEM_RESET. Verified: a guest
+  `reboot` (systemd shutdown -> PSCI SYSTEM_RESET) makes the runner re-exec itself;
+  the VM boots back to multi-user, gets DHCP/DNS and accepts SSH again. Post-reboot
+  checks (`systemctl is-system-running`, `systemctl --failed`, DNS) passed.
 
 ### Bugs found by booting a real distro (all fixed and regression-tested)
 
