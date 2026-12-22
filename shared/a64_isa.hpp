@@ -919,6 +919,12 @@ GPUVM_NOINLINE bool mem_read1(A64State& s, uint64_t va, unsigned size, uint64_t&
 }
 
 GPUVM_HD bool mem_read(A64State& s, uint64_t va, unsigned size, uint64_t& out) {
+  if (s.sys_mode && s.mmio_done && !s.mmio_write && s.mmio_va == va &&
+      s.mmio_size == size) {
+    out = s.mmio_rdata;
+    s.mmio_done = 0;
+    return true;
+  }
   if (s.sys_mode) {
     if (size > 1u && ((unsigned)(va & 0xFFFULL) + size) > 0x1000u)
       return mem_read1(s, va, size, out);  // crosses 4 KiB page
@@ -974,6 +980,11 @@ GPUVM_NOINLINE bool mem_write1(A64State& s, uint64_t va, unsigned size, uint64_t
 }
 
 GPUVM_HD bool mem_write(A64State& s, uint64_t va, unsigned size, uint64_t v) {
+  if (s.sys_mode && s.mmio_done && s.mmio_write && s.mmio_va == va &&
+      s.mmio_size == size) {
+    s.mmio_done = 0;
+    return true;
+  }
   if (s.sys_mode) {
     if (size > 1u && ((unsigned)(va & 0xFFFULL) + size) > 0x1000u)
       return mem_write1(s, va, size, v);  // crosses 4 KiB page
