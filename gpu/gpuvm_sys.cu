@@ -103,8 +103,8 @@ int main(int argc, char** argv) {
     } else if (a == "--vcpus") {
       std::string v;
       uint64_t vc = 0;
-      if (!next(v) || !gpuvm::hv_parse_u64(v.c_str(), vc) || vc < 1 || vc > 1024) {
-        fprintf(stderr, "bad --vcpus (1..1024)\n"); return 2;
+      if (!next(v) || !gpuvm::hv_parse_u64(v.c_str(), vc) || vc < 1 || vc > 4096) {
+        fprintf(stderr, "bad --vcpus (1..4096)\n"); return 2;
       }
       opt.vcpus = (int)vc;
     } else if (a == "--max-steps") {
@@ -233,35 +233,47 @@ int main(int argc, char** argv) {
       }
     }
 
-    // Build the device state array for all vCPUs.
-    for (int i = 0; i < nvcpus; ++i) {
-      hostStates[(size_t)i] = vm.vcpu(i);
-      hostStates[(size_t)i].ram = useVramCache ? vramMirror : devRam;
-      hostStates[(size_t)i].dirty_map = useVramCache ? devDirty : nullptr;
-    }
-    CUDA_CHECK(cudaMemcpy(deviceStates, hostStates.data(),
-                          (size_t)nvcpus * sizeof(gpuvm::A64State), cudaMemcpyHostToDevice));
-
-    CUDA_CHECK(cudaEventRecord(evStart));
-    vcpu_sys_kernel<<<nvcpus, 32>>>(deviceStates, nvcpus, budget, deviceSteps);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaEventRecord(evStop));
-    CUDA_CHECK(cudaStreamSynchronize(0));
-    float ms = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, evStart, evStop));
-    kernelMs += ms;
-
-    CUDA_CHECK(cudaMemcpy(hostSteps.data(), deviceSteps,
-                          (size_t)nvcpus * sizeof(uint64_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(hostStates.data(), deviceStates,
-                          (size_t)nvcpus * sizeof(gpuvm::A64State), cudaMemcpyDeviceToHost));
+    // Compact: only transfer/launch running vCPUs. During early boot most of a
+    // large vCPU set is off (PSCI CPU_ON hasn't run yet), so copying their full
+    // ~15 KB state every slice would dominate host CPU and kill throughput.
+    std::vector<int> runIdx;
+    runIdx.reserve((size_t)nvcpus);
+    for (int i = 0; i < nvcpus; ++i)
+      if (vm.vcpu(i).running) runIdx.push_back(i);
+    const int runCount = (int)runIdx.size();
 
     uint64_t ran = 0;
-    for (int i = 0; i < nvcpus; ++i) {
-      ran += hostSteps[(size_t)i];
-      vm.vcpu(i) = hostStates[(size_t)i];
-      vm.vcpu(i).ram = hostRam;
-      vm.vcpu(i).dirty_map = nullptr;
+    if (runCount > 0) {
+      for (int k = 0; k < runCount; ++k) {
+        int i = runIdx[(size_t)k];
+        hostStates[(size_t)k] = vm.vcpu(i);
+        hostStates[(size_t)k].ram = useVramCache ? vramMirror : devRam;
+        hostStates[(size_t)k].dirty_map = useVramCache ? devDirty : nullptr;
+      }
+      CUDA_CHECK(cudaMemcpy(deviceStates, hostStates.data(),
+                            (size_t)runCount * sizeof(gpuvm::A64State), cudaMemcpyHostToDevice));
+
+      CUDA_CHECK(cudaEventRecord(evStart));
+      vcpu_sys_kernel<<<runCount, 32>>>(deviceStates, runCount, budget, deviceSteps);
+      CUDA_CHECK(cudaGetLastError());
+      CUDA_CHECK(cudaEventRecord(evStop));
+      CUDA_CHECK(cudaStreamSynchronize(0));
+      float ms = 0.0f;
+      CUDA_CHECK(cudaEventElapsedTime(&ms, evStart, evStop));
+      kernelMs += ms;
+
+      CUDA_CHECK(cudaMemcpy(hostSteps.data(), deviceSteps,
+                            (size_t)runCount * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(hostStates.data(), deviceStates,
+                            (size_t)runCount * sizeof(gpuvm::A64State), cudaMemcpyDeviceToHost));
+
+      for (int k = 0; k < runCount; ++k) {
+        int i = runIdx[(size_t)k];
+        ran += hostSteps[(size_t)k];
+        vm.vcpu(i) = hostStates[(size_t)k];
+        vm.vcpu(i).ram = hostRam;
+        vm.vcpu(i).dirty_map = nullptr;
+      }
     }
 
     // Write back guest-dirtied pages from VRAM to canonical host RAM.
