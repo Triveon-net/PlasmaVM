@@ -307,11 +307,17 @@ int main(int argc, char** argv) {
       if (gpuBusy > 100.0) gpuBusy = 100.0;
       fprintf(stderr,
               "gpuvm-sys: telemetry steps=%llu mips=%.2f pc=0x%llx el=%u exc=%llu undef=%llu uart=%zu "
-              "disk_read=%llu disk_write=%llu gpu_busy=%.1f cpus=%d\n",
+              "disk_read=%llu disk_write=%llu gpu_busy=%.1f cpus=%d "
+              "last_esr=0x%08x last_elr=0x%llx last_far=0x%llx "
+              "undef_inst=0x%08x undef_pc=0x%llx sysreg_unknown=%llu\n",
               (unsigned long long)totalSteps, mips, (unsigned long long)vm.s.pc, vm.s.el,
               (unsigned long long)vm.s.exc_count, (unsigned long long)vm.s.undef_count,
               vm.m.uart.log.size(), (unsigned long long)vm.m.disk_read_bytes,
-              (unsigned long long)vm.m.disk_write_bytes, gpuBusy, nvcpus);
+              (unsigned long long)vm.m.disk_write_bytes, gpuBusy, nvcpus,
+              vm.s.exc_last_esr, (unsigned long long)vm.s.exc_last_elr,
+              (unsigned long long)vm.s.exc_last_far, vm.s.undef_inst,
+              (unsigned long long)vm.s.undef_pc,
+              (unsigned long long)vm.s.sysreg_unknown_count);
       lastTelemetry = nowWall;
       lastTelemetrySteps = totalSteps;
       lastTelemetryKernelMs = kernelMs;

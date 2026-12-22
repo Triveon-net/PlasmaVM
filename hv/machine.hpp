@@ -85,7 +85,13 @@ struct Gic {
   }
 
   static uint32_t bit_of(unsigned irq) { return 1u << (irq & 31u); }
-  bool enabled_bit(unsigned irq) const { return (enabled[irq >> 5] & bit_of(irq)) != 0; }
+  // GICv2: SGIs (0-15) and PPIs (16-31) are always enabled; the distributor
+  // enable registers (GICD_ISENABLER) only govern SPIs (IRQ >= 32). Returning
+  // false here made every IPI (SGI) and timer tick (PPI) undeliverable.
+  bool enabled_bit(unsigned irq) const {
+    if (irq < 32) return true;
+    return (enabled[irq >> 5] & bit_of(irq)) != 0;
+  }
   bool group_is1(unsigned irq) const { return (group[irq >> 5] & bit_of(irq)) != 0; }
   bool active_bit(unsigned cpu, unsigned irq) const { return (cpus[cpu].active[irq >> 5] & bit_of(irq)) != 0; }
   bool pending_bit(unsigned cpu, unsigned irq) const {
@@ -185,7 +191,7 @@ struct Gic {
     cpus[cpu].active[irq >> 5] &= ~bit_of(irq);
   }
 
-  uint32_t read_dist(uint64_t off, unsigned size) {
+  uint32_t read_dist(uint64_t off, unsigned size, unsigned cpu) {
     if (off < 0x1000) {
       if (off == 0x000) return ctl;
       if (off == 0x004) return (uint32_t)((GIC_NWORDS - 1) | ((cpus.size() - 1) << 5));
@@ -210,7 +216,13 @@ struct Gic {
       }
       if (off >= 0x800 && off < 0x800 + GIC_MAX_IRQ) {
         uint64_t idx = off - 0x800;
-        if (idx < 32) return 0x01010101u;
+        if (idx < 32) {
+          // SGI/PPI target registers are banked per CPU: each CPU reads its own
+          // routing (CPU `cpu` -> byte mask 1<<cpu). Returning CPU0 for every
+          // CPU made gic_cpu_map[] collapse to CPU0 and all IPIs target CPU0.
+          uint32_t byte = (cpu < cpus.size()) ? (1u << cpu) : 1u;
+          return byte * 0x01010101u;
+        }
         uint32_t v = 0;
         for (unsigned i = 0; i < size && idx + i < GIC_MAX_IRQ; ++i) {
           uint32_t t = target[idx + i] ? target[idx + i] : 1u;
@@ -579,7 +591,7 @@ struct Machine {
   bool mmio_read(int cpu, uint64_t pa, unsigned size, uint64_t& val) {
     val = 0;
     if (pa >= GPUVM_GICD_BASE && pa < GPUVM_GICD_BASE + 0x10000) {
-      val = gic.read_dist(pa - GPUVM_GICD_BASE, size);
+      val = gic.read_dist(pa - GPUVM_GICD_BASE, size, (unsigned)cpu);
       return true;
     }
     if (pa >= GPUVM_GICC_BASE && pa < GPUVM_GICC_BASE + 0x10000) {
