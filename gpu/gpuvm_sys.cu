@@ -311,6 +311,7 @@ int main(int argc, char** argv) {
         hostStates[(size_t)k] = vm.vcpu(i);
         hostStates[(size_t)k].ram = useVramCache ? vramMirror : devRam;
         hostStates[(size_t)k].dirty_map = useVramCache ? devDirty : nullptr;
+        hostStates[(size_t)k].smp_active = (runCount > 1) ? 1u : 0u;
       }
       CUDA_CHECK(cudaMemcpy(deviceStates, hostStates.data(),
                             (size_t)runCount * sizeof(gpuvm::A64State), cudaMemcpyHostToDevice));

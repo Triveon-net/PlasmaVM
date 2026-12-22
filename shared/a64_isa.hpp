@@ -90,6 +90,9 @@ struct A64State {
   uint64_t excl_val2;
   // 1 = vCPU is halted on WFI and must not be scheduled until an IRQ arrives.
   uint32_t wfi_wait;
+  // 1 = more than one vCPU is executing concurrently (host-set per slice).
+  // When 0, exclusive ops do not need cross-vCPU atomics and stay fast.
+  uint32_t smp_active;
   // 32 x 128-bit FP/SIMD registers (scalar subset uses vlo; Q uses vhi too).
   uint64_t vlo[32];
   uint64_t vhi[32];
@@ -212,6 +215,7 @@ GPUVM_HD void a64_init(A64State& s) {
   s.excl_val = 0;
   s.excl_val2 = 0;
   s.wfi_wait = 0;
+  s.smp_active = 0;
   for (int i = 0; i < 32; ++i) {
     s.vlo[i] = 0;
     s.vhi[i] = 0;
@@ -578,6 +582,14 @@ GPUVM_HD bool gpuvm_ram_cas(A64State& s, uint64_t pa, unsigned size, uint64_t ex
   newv &= mask;
   uint8_t* base = s.ram;
   bool ok = false;
+  if (!s.smp_active) {
+    // Single active vCPU: no cross-CPU race possible; plain compare+write is
+    // much faster than a system-scope atomic over PCIe.
+    uint64_t cur = 0;
+    if (!pa_read(s, pa, size, cur)) return false;
+    if ((cur & mask) != expected) return false;
+    return pa_write(s, pa, size, newv);
+  }
   if (size == 8 && (off & 7ULL) == 0) {
     ok = (gpuvm_atomic_cas64(base + off, expected, newv) == expected);
   } else if (size == 4 && (off & 3ULL) == 0) {
@@ -3315,7 +3327,6 @@ inline void a64_hist_count(uint32_t inst, uint32_t el) {
 // returns false and leaves s.pc pointing at the trapping instruction.
 GPUVM_HD bool a64_step(A64State& s) {
   if (s.trap != TRAP_NONE) return false;
-  GPUVM_COMPILER_BARRIER();
 
   uint32_t inst = 0;
   if (s.sys_mode) {
@@ -3745,7 +3756,8 @@ GPUVM_HD bool a64_step(A64State& s) {
   // order shared guest-memory accesses across emulated vCPUs.
   if ((inst & 0xFFFFF01Fu) == 0xD503201Fu) return true;
   if ((inst & 0xFFFFF000u) == 0xD5033000u) {
-    GPUVM_SYS_FENCE();
+    // ISB needs no data-memory fence; DMB/DSB only matter across vCPUs.
+    if (s.smp_active && inst != 0xD5033FDFu) GPUVM_SYS_FENCE();
     return true;
   }
   // SYS (cache/TLB maintenance): cache maintenance is a no-op; TLBI flushes
@@ -4078,7 +4090,7 @@ GPUVM_HD bool a64_step(A64State& s) {
         }
         write_gpr(s, rt, v1 & mask, false, size == 3);
         write_gpr(s, rt2, v2 & mask, false, size == 3);
-        if (!o2 || ((inst >> 15) & 1u)) GPUVM_SYS_FENCE();
+        if (s.smp_active && (!o2 || ((inst >> 15) & 1u))) GPUVM_SYS_FENCE();
         s.excl_valid = 1;
         s.excl_addr = base;
         s.excl_size = total;
@@ -4087,7 +4099,7 @@ GPUVM_HD bool a64_step(A64State& s) {
       } else {
         uint64_t v1 = read_gpr(s, rt, false, size == 3) & mask;
         uint64_t v2 = read_gpr(s, rt2, false, size == 3) & mask;
-        if (o2 || ((inst >> 15) & 1u)) GPUVM_SYS_FENCE();
+        if (s.smp_active && (o2 || ((inst >> 15) & 1u))) GPUVM_SYS_FENCE();
         bool ok = (s.excl_valid != 0) && (s.excl_addr == base) && (s.excl_size == total);
         if (ok) {
           bool cas_ok = false;
@@ -4119,7 +4131,7 @@ GPUVM_HD bool a64_step(A64State& s) {
       if (!mem_read(s, addr, nbytes, raw)) GV_FAULT(addr);
       uint64_t res = (size == 3) ? raw : (raw & ones(nbytes * 8));
       write_gpr(s, rt, res, false, size == 3);
-      if (o2 || ((inst >> 15) & 1u)) GPUVM_SYS_FENCE();
+      if (s.smp_active && (o2 || ((inst >> 15) & 1u))) GPUVM_SYS_FENCE();
       if (!o2) {
         s.excl_valid = 1;
         s.excl_addr = addr;
@@ -4138,7 +4150,7 @@ GPUVM_HD bool a64_step(A64State& s) {
         s.excl_valid = 0;
         write_gpr(s, rs, ok ? 0ULL : 1ULL, false, false);
       } else {
-        GPUVM_SYS_FENCE();
+        if (s.smp_active) GPUVM_SYS_FENCE();
         if (!mem_write(s, addr, nbytes, v)) GV_FAULT(addr);
       }
     }

@@ -682,7 +682,7 @@ static __device__ __forceinline__ int fast_exec(A64State& sh, FastState<SYS>& f,
     }
     if ((inst & 0xFFFFF000u) == 0xD5033000u) {  // barriers (DMB/DSB/ISB)
       if (inst == 0xD5033F5Fu) return 0;        // CLREX
-      if (SYS) GPUVM_SYS_FENCE();               // order shared guest RAM
+      if (SYS && sh.smp_active && inst != 0xD5033FDFu) GPUVM_SYS_FENCE();
       FDONE();
     }
     if ((inst & 0xFFFFF0DFu) == 0xD50340DFu) {  // DAIFSet / DAIFClr (bit5 = clr)
@@ -975,7 +975,6 @@ static __device__ __forceinline__ int fast_exec(A64State& sh, FastState<SYS>& f,
 
 template <bool SYS>
 static __device__ __forceinline__ bool fast_step(A64State& sh, FastState<SYS>& f) {
-  GPUVM_COMPILER_BARRIER();
   uint32_t inst = 0;
 #if defined(GPUVM_PROFILE)
   uint64_t _t0 = clock64();
