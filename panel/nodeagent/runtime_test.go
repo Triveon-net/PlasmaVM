@@ -10,6 +10,29 @@ import (
 	"github.com/gpuvm/gpuvm/panel/model"
 )
 
+func TestRuntimeListsImages(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"b.ext4", "a.img", "vmlinuz.raw", "ignore.txt", ".hidden.ext4"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "subdir.ext4"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rt := NewRuntime(RuntimeConfig{ImagesDir: dir})
+	got := rt.Images()
+	want := []string{"a.img", "b.ext4"}
+	if len(got) != len(want) {
+		t.Fatalf("Images() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("Images() = %v, want %v", got, want)
+		}
+	}
+}
+
 func TestRuntimeReportsMissingKernel(t *testing.T) {
 	rt := NewRuntime(RuntimeConfig{Backend: "cpu", Bin: "/bin/false"})
 	rt.Handle(model.VMCommand{ID: 1, VMID: "vm-1", Action: "start"})

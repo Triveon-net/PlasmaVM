@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -100,6 +101,31 @@ type vmProcess struct {
 	lastDiskWrite  uint64
 	lastDiskSample time.Time
 	haveDiskSample bool
+}
+
+// Images returns the disk images available in the configured images dir.
+func (r *Runtime) Images() []string {
+	entries, err := os.ReadDir(r.cfg.ImagesDir)
+	if err != nil {
+		return []string{}
+	}
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		if ext != ".ext4" && ext != ".img" {
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Runtime supervises real gpuvm VM processes on one node.
@@ -243,7 +269,12 @@ func (r *Runtime) startLocked(p *vmProcess) {
 	}
 	if _, err := os.Stat(disk); err != nil {
 		p.status = model.VMStatusError
-		p.errMsg = fmt.Sprintf("disk image not readable: %v", err)
+		avail := r.Images()
+		if len(avail) > 0 {
+			p.errMsg = fmt.Sprintf("disk image not readable: %v (available: %s)", err, strings.Join(avail, ", "))
+		} else {
+			p.errMsg = fmt.Sprintf("disk image not readable: %v (no .ext4/.img images in %s)", err, cfg.ImagesDir)
+		}
 		return
 	}
 	mem := p.spec.MemoryMB

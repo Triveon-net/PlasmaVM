@@ -534,6 +534,7 @@ func (s *Store) recomputeLocked() {
 
 func cloneNode(n *model.Node) model.Node {
 	c := *n
+	c.Images = append([]string{}, n.Images...)
 	c.GPUs = make([]model.GPU, len(n.GPUs))
 	for i, g := range n.GPUs {
 		cg := g
@@ -895,6 +896,12 @@ func (s *Store) UpdateVM(id string, req model.CreateVMRequest) (model.VM, error)
 		vm.Image = strings.TrimSpace(req.Image)
 	}
 	vm.Description = strings.TrimSpace(req.Description)
+	if vm.Status == model.VMStatusError {
+		// A failed start left no running process; after fixing the config the VM
+		// is ready to be started again.
+		vm.Status = model.VMStatusStopped
+		vm.Error = ""
+	}
 	vm.UpdatedAt = now
 	if s.demoMode {
 		s.appendConsoleLocked(vm, now,
@@ -1210,6 +1217,9 @@ func (s *Store) HeartbeatNodeFull(id string, hb model.HeartbeatRequest) (model.N
 	n.CPUPercent = clamp(hb.CPUPercent, 0, 100)
 	if hb.MemUsedMB > 0 {
 		n.MemUsedMB = hb.MemUsedMB
+	}
+	if hb.Images != nil {
+		n.Images = append([]string{}, hb.Images...)
 	}
 	for _, gh := range hb.GPUs {
 		for i := range n.GPUs {

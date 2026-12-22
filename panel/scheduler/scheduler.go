@@ -186,7 +186,7 @@ func ValidateAction(vm model.VM, action string) error {
 
 // ValidateUpdate enforces that placement fields cannot change while a VM is not stopped.
 func ValidateUpdate(current model.VM, req PlacementRequest, nodes []model.Node, vms []model.VM) error {
-	if current.Status != model.VMStatusStopped {
+	if current.Status != model.VMStatusStopped && current.Status != model.VMStatusError {
 		changed := req.NodeID != current.NodeID ||
 			req.GPUID != current.GPUID ||
 			req.VCPUs != current.VCPUs ||

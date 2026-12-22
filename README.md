@@ -42,6 +42,18 @@ go run .                        # http://127.0.0.1:3000
 Login (Dev-Default): `admin` / `admin` (überschreibbar via `PANEL_ADMIN_PASSWORD`).
 Optional: `PANEL_OPERATOR_PASSWORD`, `PANEL_VIEWER_PASSWORD` für weitere Rollen.
 
+### Start/Stop-Skripte
+
+```bash
+./scripts/start.sh   # baut Panel + Node-Agent, startet beides, Strg+C stoppt alles
+./scripts/stop.sh    # stoppt eine laufende Instanz (auch aus anderem Terminal)
+```
+
+`start.sh` nutzt standardmäßig das GPU-Backend (`gpu/gpuvm-sys`), liest `APP_HOST`,
+`APP_PORT` und `CLUSTER_TOKEN` aus `panel/.env` und zeigt die Logs mit `[panel]`/`[node]`-Prefix.
+Verfügbare Disk-Images werden vom Node-Agent aus `GPUVM_IMAGES_DIR` gemeldet und im VM-Formular
+zur Auswahl angeboten.
+
 Wichtige Env-Variablen:
 
 | Variable | Default | Bedeutung |

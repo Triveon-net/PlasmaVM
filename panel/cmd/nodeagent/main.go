@@ -118,6 +118,7 @@ func main() {
 					CPUPercent: readCPUPercent(),
 					MemUsedMB:  readMemUsedMB(),
 					GPUs:       make([]model.HeartbeatGPU, 0, len(detected)),
+					Images:     runtime.Images(),
 					VMs:        runtime.Reports(),
 				}
 				for _, gpu := range detected {

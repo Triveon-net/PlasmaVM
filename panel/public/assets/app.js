@@ -742,10 +742,11 @@ function renderNode() {
           ${tile('Status', statusLabel(node.status), node.simulated ? 'Simulierter Node-Agent' : 'Registrierter Node-Agent')}
           ${tile('Adresse', node.address || '–', node.id, true)}
           ${tile('Uptime', fmtUptime(node.uptime_sec), `Version ${node.version || '–'}`)}
-          ${tile('CPU', `${cpuPct.toFixed(0)}%`, `simulierte Host-CPU`)}
+          ${tile('CPU', `${cpuPct.toFixed(0)}%`, `Host-CPU`)}
           ${tile('RAM', `${fmtMB(node.mem_used_mb)} / ${fmtMB(node.mem_total_mb)}`, `${memPct.toFixed(0)}% belegt`)}
           ${tile('GPUs', `${gpuCount}`, `${fmtInt(coresUsed)} / ${fmtInt(coresTotal)} Cores belegt`)}
           ${tile('VMs', `${nodeVms.length}`, `${node.running_vms} laufen`)}
+          ${tile('Disk-Images', (node.images || []).length ? `${node.images.length} verfügbar` : '–', (node.images || []).join(', ') || 'GPUVM_IMAGES_DIR leer', false, 'node-images-tile')}
           ${tile('Heartbeat', timeAgo(node.last_seen), fmtDateTime(node.last_seen))}
         </div>
       </div>
@@ -1662,6 +1663,17 @@ function openConfirm({ title, message, confirmLabel = 'Bestätigen', danger = fa
   </div>`);
 }
 
+function imageOptionsFor(nodeId, selectedImage) {
+  const node = findNode(nodeId);
+  const list = [];
+  for (const img of (node?.images || [])) {
+    if (img && !list.includes(img)) list.push(img);
+  }
+  if (selectedImage && !list.includes(selectedImage)) list.push(selectedImage);
+  if (!list.length) return '<option value="">Keine Disk-Images auf Node</option>';
+  return list.map((img) => `<option value="${esc(img)}" ${img === selectedImage ? 'selected' : ''}>${esc(img)}</option>`).join('');
+}
+
 function gpuOptionsFor(nodeId, selectedGpuId, excludeVmId) {
   const node = findNode(nodeId);
   if (!node || !node.gpus.length) return '<option value="">Keine GPU auf dieser Node</option>';
@@ -1682,7 +1694,7 @@ function openVMForm(vmId = null, preselectNodeId = null) {
     toast('Keine Nodes im Cluster vorhanden.', 'error');
     return;
   }
-  const placementEditable = !editing || editing.status === 'stopped';
+  const placementEditable = !editing || editing.status === 'stopped' || editing.status === 'error';
   const defaultNodeId = editing ? editing.node_id : (preselectNodeId || nodes.find((n) => n.status === 'online')?.id || nodes[0].id);
   const defaultNode = findNode(defaultNodeId) || nodes[0];
   const defaultGpuId = editing && editing.node_id === defaultNode.id
@@ -1697,9 +1709,8 @@ function openVMForm(vmId = null, preselectNodeId = null) {
     </option>`;
   }).join('');
 
-  const images = [...IMAGES];
-  if (editing && editing.image && !images.includes(editing.image)) images.push(editing.image);
-  const imageOptions = images.map((img) => `<option value="${esc(img)}" ${editing && editing.image === img ? 'selected' : ''}>${esc(img)}</option>`).join('');
+  const selectedImage = editing ? editing.image : ((defaultNode.images || [])[0] || '');
+  const imageOptions = imageOptionsFor(defaultNode.id, selectedImage);
 
   const disabledAttr = placementEditable ? '' : 'disabled';
 
@@ -1753,6 +1764,7 @@ function openVMForm(vmId = null, preselectNodeId = null) {
           <div class="field">
             <label for="vm-image">Image</label>
             <select class="select" id="vm-image">${imageOptions}</select>
+            <div class="field-help">Verfügbare Images aus <span class="mono">GPUVM_IMAGES_DIR</span> der Node (vom Node-Agent gemeldet).</div>
           </div>
           <div class="field field-full">
             <label for="vm-desc">Beschreibung</label>
@@ -1782,6 +1794,11 @@ function onVMNodeChange() {
   const editing = editingId ? findVM(editingId) : null;
   const selectedGpu = editing && editing.node_id === nodeSel.value ? editing.gpu_id : null;
   gpuSel.innerHTML = gpuOptionsFor(nodeSel.value, selectedGpu, editingId);
+  const imageSel = document.getElementById('vm-image');
+  if (imageSel) {
+    const selectedImage = editing && editing.node_id === nodeSel.value ? editing.image : null;
+    imageSel.innerHTML = imageOptionsFor(nodeSel.value, selectedImage);
+  }
   updateVMLimits();
 }
 
@@ -1853,6 +1870,7 @@ async function submitVMForm(form) {
   if (!name) return fail('Name ist erforderlich.');
   if (!nodeId) return fail('Bitte eine Node auswählen.');
   if (!gpuId) return fail('Bitte eine GPU auswählen (1 VM = 1 GPU).');
+  if (!image) return fail(`Kein Disk-Image ausgewählt. Auf der Node muss eine Image-Datei in GPUVM_IMAGES_DIR liegen (gemeldet: ${(findNode(nodeId)?.images || []).join(', ') || 'keine'}).`);
 
   const node = findNode(nodeId);
   if (!node) return fail('Node nicht gefunden.');

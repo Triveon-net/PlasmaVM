@@ -66,6 +66,7 @@ type Node struct {
 	GPUCount     int       `json:"gpu_count"`
 	VMCount      int       `json:"vm_count"`
 	RunningVMs   int       `json:"running_vms"`
+	Images       []string  `json:"images"`
 	GPUs         []GPU     `json:"gpus"`
 }
 
@@ -183,6 +184,7 @@ type HeartbeatRequest struct {
 	CPUPercent float64        `json:"cpu_percent"`
 	MemUsedMB  int            `json:"mem_used_mb"`
 	GPUs       []HeartbeatGPU `json:"gpus"`
+	Images     []string       `json:"images,omitempty"`
 	VMs        []HeartbeatVM  `json:"vms,omitempty"`
 }
 

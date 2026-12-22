@@ -681,6 +681,23 @@ func TestRealModeVMRuntimeLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HeartbeatNodeFull stopped: %v", err)
 	}
+	// Updating an errored VM changes its image and resets it to stopped.
+	_, _, err = st.HeartbeatNodeFull("node-real", model.HeartbeatRequest{
+		VMs: []model.HeartbeatVM{{ID: vm.ID, Status: model.VMStatusError, Error: "disk image not readable"}},
+	})
+	if err != nil {
+		t.Fatalf("HeartbeatNodeFull error: %v", err)
+	}
+	updated, err := st.UpdateVM(vm.ID, model.CreateVMRequest{
+		Name: vm.Name, NodeID: "node-real", GPUID: "node-real-gpu0",
+		VCPUs: 2, MemoryMB: 1024, VramMB: 512, DiskGB: 10, Image: "gpuvm-root.ext4",
+	})
+	if err != nil {
+		t.Fatalf("UpdateVM image: %v", err)
+	}
+	if updated.Image != "gpuvm-root.ext4" || updated.Status != model.VMStatusStopped || updated.Error != "" {
+		t.Fatalf("image/error state not updated: %+v", updated)
+	}
 	if err := st.DeleteVM(vm.ID); err != nil {
 		t.Fatalf("DeleteVM after stop: %v", err)
 	}
