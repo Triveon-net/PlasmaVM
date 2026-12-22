@@ -131,7 +131,8 @@ int HvVm::init() {
 
   std::vector<uint8_t> dtb = build_dtb(m, opt.ramSize, dtbAddr, initrdAddr, initrdEnd,
                                          opt.bootargs, opt.vcpus);
-  if (dtb.size() > 0x70000) {
+  // DTB sits at RAM_BASE below the 2 MiB-aligned kernel image.
+  if (dtb.size() > 0x1F0000) {
     fprintf(stderr, "hv: DTB too large (%zu)\n", dtb.size());
     return 2;
   }
@@ -171,7 +172,10 @@ int HvVm::init() {
     st.ram_base = GPUVM_RAM_BASE;
     st.ram_size = opt.ramSize;
     st.cpu_id = (uint32_t)i;
-    st.sp_el1 = (GPUVM_RAM_BASE + opt.ramSize - 0x10000ULL * (uint64_t)(i + 1)) & ~0xFULL;
+    // Per-vCPU stacks live just below the initrd (or top of RAM), so they
+    // never overlap the initrd image.
+    uint64_t stackTop = (initrdAddr != 0) ? initrdAddr : (GPUVM_RAM_BASE + opt.ramSize);
+    st.sp_el1 = (stackTop - 0x10000ULL * (uint64_t)(i + 1)) & ~0xFULL;
     st.cntfrq_el0 = GPUVM_CNTFRQ;
   }
   s.pc = kernelEntry;
@@ -332,6 +336,8 @@ bool HvVm::handle_trap(int cpu) {
     s.vgic_rdata = out;
     s.vgic_done = 1;
     s.trap = TRAP_NONE;
+    // IAR/EOI/DIR/SGI1R change pending/IRQ-line state immediately.
+    tick_events(cpu, 0x1000u);
     return true;
   }
   if (s.trap == TRAP_HVC || s.trap == TRAP_SMC) {

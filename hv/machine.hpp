@@ -223,7 +223,8 @@ struct Gic {
   // ---------- GICv3 distributor / redistributor / CPU interface ----------
   uint64_t read_dist_v3(uint64_t off, unsigned size, unsigned cpu) {
     (void)cpu;
-    if (off == 0x0000) return dist_ctlr;
+    // Single security state (no EL3): GICD_CTLR.DS is RAO/WI on GICv3.
+    if (off == 0x0000) return dist_ctlr | (1u << 6);
     if (off == 0x0004) return (uint64_t)((GIC_NWORDS - 1) | (0u << 5));
     if (off == 0x0008) return 0x0100043Bu; // GICD_IIDR
     if (off >= 0x0080 && off < 0x0080 + GIC_NWORDS * 4) return group[(off - 0x0080) / 4];
@@ -365,12 +366,13 @@ struct Gic {
     if (off == 0x0010 || off == 0x0070) return;
   }
 
-  void send_sgi1r(uint64_t val) {
+  void send_sgi1r(uint64_t val, unsigned sender) {
     uint32_t intid = (uint32_t)((val >> 24) & 0xFu);
     if (intid >= 16) return;
     bool irm = ((val >> 40) & 1u) != 0;
     if (irm) {
-      for (unsigned c = 1; c < cpus.size(); ++c) send_sgi(c, intid);
+      for (unsigned c = 0; c < cpus.size(); ++c)
+        if (c != sender) send_sgi(c, intid);
       return;
     }
     uint32_t list = (uint32_t)(val & 0xFFFFu);
@@ -428,7 +430,7 @@ struct Gic {
       case VGIC_AP0R0: case VGIC_AP1R0: out = 0; break;
       case VGIC_SGI1R: case VGIC_ASGI1R: case VGIC_SGI0R:
         if (write) {
-          if (smp_active_hint()) send_sgi1r(val);
+          if (smp_active_hint()) send_sgi1r(val, cpu);
         }
         out = 0;
         break;

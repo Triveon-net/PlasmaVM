@@ -74,11 +74,12 @@ inline std::vector<uint8_t> build_dtb(Machine& m, uint64_t ram_size, uint64_t dt
   f.prop_u32("#size-cells", 0);
   for (int i = 0; i < cpu_count; ++i) {
     char cpuname[32];
-    snprintf(cpuname, sizeof(cpuname), "cpu@%d", i);
+    uint32_t aff = gpuvm_mpidr_aff((uint32_t)i);
+    snprintf(cpuname, sizeof(cpuname), "cpu@%x", aff);
     f.begin_node(cpuname);
     f.prop_string("device_type", "cpu");
     f.prop_string("compatible", "arm,cortex-a72");
-    f.prop_u32("reg", gpuvm_mpidr_aff((uint32_t)i));
+    f.prop_u32("reg", aff);
     f.prop_string("enable-method", "psci");
     f.end_node();
   }

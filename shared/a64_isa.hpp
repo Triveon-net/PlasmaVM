@@ -3409,7 +3409,10 @@ GPUVM_HD bool a64_step(A64State& s) {
 
   uint32_t inst = 0;
   if (s.sys_mode) {
-    if (s.irq_line) {
+    // Do not take a new IRQ while a trapped instruction is still waiting for
+    // the host to complete it (MMIO / GICv3 ICC access), or we would re-enter
+    // the handler before the IAR/EOI access finishes.
+    if (s.irq_line && !s.mmio_done && !s.vgic_done) {
       s.irq_line = 0;
       if ((s.daif & 2u) == 0) {
         a64_deliver(s, 0x80u, 0, 0, s.pc);
