@@ -76,8 +76,12 @@ int main(int argc, char** argv) {
   gpuvm::HvVm vm;
   gpuvm::HvOptions& opt = vm.opt;
   uint64_t gpuSlice = 32768;
+  // VRAM cache is opt-in. Zero-copy is the safe default: profiling showed the
+  // VRAM mirror does not improve MIPS (single-warp latency, not RAM/PCIe, is the
+  // bottleneck) and the per-slice dirty sync adds host-side overhead for large
+  // guests. Enable with GPUVM_VRAM_CACHE=1.
   const char* vramEnv = getenv("GPUVM_VRAM_CACHE");
-  bool useVramCache = !(vramEnv && vramEnv[0] == '0');
+  bool useVramCache = (vramEnv && vramEnv[0] == '1');
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];

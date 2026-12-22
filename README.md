@@ -154,12 +154,15 @@ Optionen: `--max-steps 0` (unbegrenzt), `--no-uart` (kein Live-UART auf stdout),
 `--uart-log FILE`, `--hostfwd tcp|udp:hostport:guestip:guestport`, `--rng`.
 Die Host-Stdin wird als PL011-RX in den Guest gespeist.
 
-Der GPU-Runner kann Guest-RAM als **VRAM-Page-Cache** spiegeln (Default an,
-`GPUVM_VRAM_CACHE=0` schaltet es ab): Guest-RAM bleibt kanonisch im Host-RAM, die
+Der GPU-Runner kann Guest-RAM optional als **VRAM-Page-Cache** spiegeln
+(`GPUVM_VRAM_CACHE=1`, Default **aus**): Guest-RAM bleibt kanonisch im Host-RAM, die
 GPU liest/schreibt gegen einen VRAM-Spiegel und nur dirty Pages werden an jedem
-Slice-Boundary gebatcht zurückgeschrieben/aufgefrischt. Profiling (Clock64-Cycles
-pro Slice) gibt es als Opt-in-Build: `nvcc ... -DGPUVM_PROFILE` — dann druckt
-`gpuvm-sys` `cycles/step` plus die Aufteilung `fetch/mem/translate/compute`.
+Slice-Boundary gebatcht zurückgeschrieben/aufgefrischt. Er ist experimentell: der
+per-Slice-Dirty-Sync erzeugt bei großen Guests (4096 MB) spürbaren Host-Overhead,
+und das Profiling zeigt ohnehin, dass RAM-Latenz nicht der Flaschenhals ist.
+Profiling (Clock64-Cycles pro Slice) gibt es als Opt-in-Build:
+`nvcc ... -DGPUVM_PROFILE` — dann druckt `gpuvm-sys` `cycles/step` plus die
+Aufteilung `fetch/mem/translate/compute`.
 
 Gemessene Werte auf dem Dev-Host (AMD A8-6600K, 31 GB RAM, RTX 2060, Details in
 [`docs/findings.md`](docs/findings.md)):
