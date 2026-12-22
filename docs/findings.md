@@ -33,16 +33,32 @@ Measured on the development host: AMD A8-6600K, 31 GB RAM, NVIDIA GeForce RTX 20
 |---|---:|---:|---|
 | CPU reference interpreter (g++ -O2, 1 thread) | ~151–164 ms | ~30–33 MIPS | startup not counted in kernel time |
 | QEMU user-mode 6.2 (TCG, 1 thread) | ~8 ms | ~627 MIPS | includes process startup; very fast |
-| GPU RTX 2060 — VRAM mirror | ~2.56 s | ~1.96 MIPS | 1 CUDA thread = 1 vCPU, 1/32 warp lanes active |
-| GPU RTX 2060 — zero-copy mapped host RAM | ~2.44 s | ~2.05 MIPS | loop is instruction-fetch dominated; no visible penalty vs VRAM on this test |
+| GPU RTX 2060 — VRAM mirror | ~3.39 s | ~1.48 MIPS | 1 CUDA thread = 1 vCPU, state in shared memory, I-line cache |
+| GPU RTX 2060 — zero-copy mapped host RAM | ~3.39 s | ~1.48 MIPS | same; instruction lines cached in shared memory |
 
 Tiny programs show ~6 ms wall-clock overhead per kernel launch roundtrip (includes
 CUDA setup/teardown); the syscall loop relaunches the kernel per trapped SVC.
 
 ## Interpretation
 
-- The 1-vCPU = 1-CUDA-thread interpreter delivers roughly **2 guest MIPS** on the
-  RTX 2060 in this unoptimized form — consistent with the plan's 1–5 MIPS estimate.
+- The 1-vCPU = 1-CUDA-thread interpreter delivers roughly **1.5 guest MIPS** on the
+  RTX 2060 (register-heavy loop) and **~0.9–1.2 MIPS** in Linux system-mode boot —
+  consistent with the plan's 1–5 MIPS estimate. (An earlier ~2.0 MIPS user-mode number
+  was measured before the state grew; the 1.5 MIPS figure is with the full system-mode
+  state layout and optimizations below.)
+- **Performance work (decode + caches):** the original broken dispatch reorder was
+  detected (loose masks matched `SUBS`/`SBCS` as load/store-pair/single and hints/SYS as
+  MRS/MSR; it also made a 3.5 MIPS "benchmark" by trapping to the exception vector in a
+  tiny loop — `exc=4,999,983`; never trust that number). The decode was rebuilt safely:
+  tightened masks (`0x3E000000` for pair/single, `0xFFD00000` for MRS/MSR bit 20),
+  top-level switch on `inst[28:25]` (hierarchical dispatch, 1–3 checks instead of ~15),
+  SIMD/FP group outlined into a `noinline` device function, aligned load/store fast paths,
+  TLB fast path, dedicated VA→PA fetch page cache, and a direct-mapped 64×128-byte
+  instruction line cache in shared memory with O(1) invalidation on writes to a cached
+  line. I-cache tags are cleared at every slice boundary because host-side device DMA may
+  have modified guest RAM between slices; SIMD/FP helpers are compiled out-of-line to keep
+  the hot GPR decode compact. All 12 ISA differential suites (plus bench = 13) pass on
+  CPU, GPU VRAM and GPU zero-copy after every step.
   QEMU TCG on the host CPU is ~300x faster for this serial single-core workload.
 - The SIMT hardware is essentially unused (one active lane of a 32-lane warp).
   The earlier analysis in `PLAN.md` §2 holds: single-core serial emulation is a poor
@@ -124,13 +140,19 @@ Two host runners use it:
   Ubuntu ports lists over slirp, but GPG/lz4 verification of tens of MB is very
   slow under emulation (tens of minutes), so it is a bandwidth/emulation limit,
   not a missing network feature.
-- GPU system runner (`gpuvm-sys`) with zero-copy host RAM measured **~0.72 guest
-  MIPS** (`20,000,000` instructions in `27.9 s` kernel / `28.5 s` wall, slice 8192).
-  It executes the same vCPU interpreter; each host trap/MMIO/slice end requires a
-  host roundtrip, so full Ubuntu boot on the RTX 2060 is not practical yet (and is
-  reported only as a measured feasibility result, never simulated). The system-mode
-  ISA path is identical to the CPU-tested path; the 12 ISA differential tests run
-  on both GPU cache modes and the CPU reference.
+- GPU system runner (`gpuvm-sys`) with zero-copy host RAM now measures **~0.9–1.2
+  guest MIPS** during Linux boot (`5,000,000` steps: `~4.5–5.5 s` kernel time; 60M-step
+  boot phase steady `~1.15–1.18 MIPS`, slice `32768`), up from ~0.6–0.8 MIPS before the
+  decode/cache optimizations (~1.5–2×). Profiling shows one active interpreter thread
+  (1 warp lane) is the bottleneck: each guest instruction costs ~1.2–2k GPU cycles
+  because dependent branches and shared-memory loads expose the full GPU pipeline
+  latency with no other warps to hide it (single-thread latency, not PCIe bandwidth:
+  keeping RAM in VRAM measured the same MIPS as zero-copy). The `nvidia-smi` 100 %
+  utilization is kernel-active time, not core occupancy. Meaningful further speedup
+  requires architectural work (persistent kernel + decoded-block/JIT translation or
+  SIMT batching across many vCPUs/VMs), not small tweaks. The system-mode ISA path is
+  identical to the CPU-tested path; the 12 ISA differential tests run on both GPU cache
+  modes and the CPU reference.
 
 ## Not yet implemented / limitations
 

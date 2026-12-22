@@ -30,22 +30,28 @@
     }                                                                                     \
   } while (0)
 
-__global__ void vcpu_run_kernel(gpuvm::A64State* states, int num_vcpus, uint64_t max_steps,
-                                uint64_t* steps_done) {
+__global__ void __launch_bounds__(32, 1)
+vcpu_run_kernel(gpuvm::A64State* states, int num_vcpus, uint64_t max_steps,
+                uint64_t* steps_done) {
+  // Keep the CPU state in shared memory (latency/bandwidth vs per-thread local
+  // memory), same layout as the system-mode kernel.
+  __shared__ gpuvm::A64State sh;
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= num_vcpus) return;
 
-  gpuvm::A64State s = states[idx];
+  sh = states[idx];
+  for (unsigned i = 0; i < gpuvm::A64State::ICACHE_LINES; ++i)
+    sh.icache_tags[i] = gpuvm::A64State::ICACHE_INVALID_TAG;
   uint64_t steps = 0;
   while (steps < max_steps) {
-    bool cont = gpuvm::a64_step(s);
+    bool cont = gpuvm::a64_step(sh);
     ++steps;
     if (!cont) {
-      if (s.sys_mode && s.trap == gpuvm::TRAP_NONE) continue; // exception delivered
+      if (sh.sys_mode && sh.trap == gpuvm::TRAP_NONE) continue; // exception delivered
       break;
     }
   }
-  states[idx] = s;
+  states[idx] = sh;
   steps_done[idx] = steps;
 }
 

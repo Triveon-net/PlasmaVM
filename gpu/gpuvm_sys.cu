@@ -26,21 +26,28 @@
     }                                                                                     \
   } while (0)
 
-__global__ void vcpu_sys_kernel(gpuvm::A64State* states, uint64_t slice,
+__global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states, uint64_t slice,
                                 uint64_t* steps_done) {
+  // The ~6.8 KB CPU state lives in shared memory instead of per-thread local
+  // memory, keeping it off the L1 data-cache path and reducing latency.
+  __shared__ gpuvm::A64State sh;
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx != 0) return;
-  gpuvm::A64State s = states[idx];
+  sh = states[idx];
+  // Host devices may have written guest RAM since the last slice; do not
+  // trust cached instruction lines across slices.
+  for (unsigned i = 0; i < gpuvm::A64State::ICACHE_LINES; ++i)
+    sh.icache_tags[i] = gpuvm::A64State::ICACHE_INVALID_TAG;
   uint64_t steps = 0;
   while (steps < slice) {
-    bool cont = gpuvm::a64_step(s);
+    bool cont = gpuvm::a64_step(sh);
     ++steps;
     if (!cont) {
-      if (s.sys_mode && s.trap == gpuvm::TRAP_NONE) continue; // exception delivered
+      if (sh.sys_mode && sh.trap == gpuvm::TRAP_NONE) continue; // exception delivered
       break;
     }
   }
-  states[idx] = s;
+  states[idx] = sh;
   steps_done[idx] = steps;
 }
 
@@ -56,7 +63,7 @@ static void usage(const char* p) {
 int main(int argc, char** argv) {
   gpuvm::HvVm vm;
   gpuvm::HvOptions& opt = vm.opt;
-  uint64_t gpuSlice = 8192;
+  uint64_t gpuSlice = 32768;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];

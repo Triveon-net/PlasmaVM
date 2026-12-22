@@ -612,7 +612,8 @@ System-Mode-Plattform (`hv/`, `gpu/gpuvm_sys.cu`); QEMU-Differential-Tests (`tes
 Die Ubuntu-22.04.5-arm64-Rootfs bootet auf virtio-blk bis systemd `multi-user.target`
 (DHCP/DNS/HTTP/SSH/resolved/networkd/timesyncd; `systemctl --failed` leer); Details und
 Messwerte stehen in `docs/findings.md` (CPU-System-Mode ~11–14 MIPS, Ubuntu-Boot ~7,5 min;
-GPU-System-Mode zero-copy ~0.72 MIPS; GPU-User-Mode ~2.0 MIPS).
+GPU-System-Mode zero-copy ~0.9–1.2 MIPS (optimiert: hierarchisches Decode-Dispatch,
+I-Line-Cache im Shared Memory, ausgelagertes SIMD/FP); GPU-User-Mode ~1.5 MIPS).
 Die Control Plane ist an den echten Node-Agent/VM-Runtime angedockt (keine Fake-Werte im
 Echtbetrieb).
 
@@ -620,7 +621,8 @@ Der Node-Agent startet standardmäßig das GPU-Backend (`GPUVM_BACKEND=gpu`, `gp
 Guest-vCPUs laufen als CUDA-Thread, Guest-RAM bleibt gepinnter Host-RAM (zero-copy); die
 CPU-Referenz (`hv/hv`) ist nur expliziter Debug-Fallback. Der GPU-Runner wartet mit
 `cudaStreamSynchronize` unter `cudaDeviceScheduleBlockingSync`, damit der Host-Prozess nicht
-spinnt (gemessen: GPU ~97 %, Host-CPU ~4–13 %, `nvidia-smi` listet `gpuvm-sys`, ~0,78 MIPS).
+spinnt (gemessen: GPU-Kernel aktiv ~98 %, Host-CPU ~4–13 %, `nvidia-smi` listet
+`gpuvm-sys`, ~0,9–1,2 MIPS im Boot).
 
 Panel-Live-Zugriff ist umgesetzt: Die VM-Konsole ist ein interaktives WebSocket-Terminal
 (echte PL011-/UART-Ausgabe und Tastatureingabe über `stdin` → `uart_inject`, VT100/ANSI-Auswertung,
