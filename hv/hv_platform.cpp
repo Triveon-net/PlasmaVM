@@ -63,7 +63,7 @@ int HvVm::init() {
   // can never be routed, hanging SMP bringup in synchronize_rcu.
   // The software-emulated vCPUs are slow (few MIPS total), so booting more
   // than 2 of them livelocks Linux in timer-tick/scheduler softirq storms.
-  int maxVcpus = 2;
+  int maxVcpus = 1;
   if (const char* e = getenv("GPUVM_MAX_VCPUS")) {
     int v = atoi(e);
     if (v > 0) maxVcpus = v;
