@@ -316,6 +316,9 @@ func (r *Runtime) startLocked(p *vmProcess) {
 	args := []string{"--kernel", cfg.Kernel, "--disk", disk,
 		"--ram-mb", strconv.Itoa(mem),
 		"--max-steps", "0"}
+	if p.spec.VCPUs > 0 {
+		args = append(args, "--vcpus", strconv.Itoa(p.spec.VCPUs))
+	}
 	if cfg.Net {
 		args = append(args, "--net")
 	}

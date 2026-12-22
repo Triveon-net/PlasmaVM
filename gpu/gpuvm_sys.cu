@@ -1,7 +1,8 @@
-// GPUVM system-mode runner: executes the Linux/Ubuntu guest vCPU as a CUDA
-// thread while guest RAM stays canonical in pinned host RAM (zero-copy mapped
-// over PCIe). Host-side devices (GIC/timer/UART/virtio/slirp) are serviced on
-// the CPU between GPU slices/traps, reusing hv/hv_platform.hpp.
+// GPUVM system-mode runner: executes the Linux/Ubuntu guest vCPUs as CUDA
+// threads while guest RAM stays canonical in pinned host RAM (zero-copy mapped
+// over PCIe). One vCPU = one CUDA thread. Host-side devices (GIC/timer/UART/
+// virtio/slirp) are serviced on the CPU between GPU slices/traps, reusing
+// hv/hv_platform.hpp.
 #include <cuda_runtime.h>
 
 #include <cerrno>
@@ -26,39 +27,48 @@
     }                                                                                     \
   } while (0)
 
-__global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states, uint64_t slice,
-                                uint64_t* steps_done) {
-  // The ~6.8 KB CPU state lives in shared memory instead of per-thread local
-  // memory, keeping it off the L1 data-cache path and reducing latency.
+// Single-vCPU kernel: the ~15 KB CPU state lives in shared memory (fast).
+__global__ void __launch_bounds__(32, 1) vcpu_sys_kernel1(gpuvm::A64State* states,
+                                                          uint64_t slice,
+                                                          uint64_t* steps_done) {
   __shared__ gpuvm::A64State sh;
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx != 0) return;
   sh = states[idx];
-  // Host devices may have written guest RAM since the last slice; do not
-  // trust cached instruction lines across slices.
   for (unsigned i = 0; i < gpuvm::A64State::ICACHE_LINES; ++i)
     sh.icache_tags[i] = gpuvm::A64State::ICACHE_INVALID_TAG;
   uint64_t steps = 0;
-#if defined(GPUVM_PROFILE)
-  unsigned long long cyc = 0;
-#endif
   while (steps < slice) {
-#if defined(GPUVM_PROFILE)
-    unsigned long long c0 = clock64();
-#endif
     bool cont = gpuvm::a64_step(sh);
-#if defined(GPUVM_PROFILE)
-    cyc += clock64() - c0;
-#endif
     ++steps;
     if (!cont) {
       if (sh.sys_mode && sh.trap == gpuvm::TRAP_NONE) continue; // exception delivered
       break;
     }
   }
-#if defined(GPUVM_PROFILE)
-  sh.prof_total_cycles += cyc;
-#endif
+  states[idx] = sh;
+  steps_done[idx] = steps;
+}
+
+// Multi-vCPU kernel: each thread runs one vCPU (state in per-thread local memory).
+__global__ void __launch_bounds__(32, 1) vcpu_sys_kernelN(gpuvm::A64State* states,
+                                                          int nvcpus, uint64_t slice,
+                                                          uint64_t* steps_done) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= nvcpus) return;
+  gpuvm::A64State sh = states[idx];
+  if (!sh.running) { steps_done[idx] = 0; return; }
+  for (unsigned i = 0; i < gpuvm::A64State::ICACHE_LINES; ++i)
+    sh.icache_tags[i] = gpuvm::A64State::ICACHE_INVALID_TAG;
+  uint64_t steps = 0;
+  while (steps < slice) {
+    bool cont = gpuvm::a64_step(sh);
+    ++steps;
+    if (!cont) {
+      if (sh.sys_mode && sh.trap == gpuvm::TRAP_NONE) continue; // exception delivered
+      break;
+    }
+  }
   states[idx] = sh;
   steps_done[idx] = steps;
 }
@@ -66,8 +76,8 @@ __global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states
 static void usage(const char* p) {
   fprintf(stderr,
           "usage: %s --kernel <Image> [--initrd <file>] [--disk <img>] [--ram-mb N]\n"
-          "          [--bootargs \"...\"] [--dtb-out file] [--uart-log file] [--rng]\n"
-          "          [--net] [--hostfwd tcp|udp:hp:gip:gport] [--max-steps N]\n"
+          "          [--vcpus N] [--bootargs \"...\"] [--dtb-out file] [--uart-log file]\n"
+          "          [--rng] [--net] [--hostfwd tcp|udp:hp:gip:gport] [--max-steps N]\n"
           "          [--gpu-slice N] [--no-uart] [--trace]\n",
           p);
 }
@@ -109,6 +119,13 @@ int main(int argc, char** argv) {
         fprintf(stderr, "bad --ram-mb\n"); return 2;
       }
       opt.ramSize *= 1024 * 1024;
+    } else if (a == "--vcpus") {
+      std::string v;
+      uint64_t vc = 0;
+      if (!next(v) || !gpuvm::hv_parse_u64(v.c_str(), vc) || vc < 1 || vc > 1024) {
+        fprintf(stderr, "bad --vcpus (1..1024)\n"); return 2;
+      }
+      opt.vcpus = (int)vc;
     } else if (a == "--max-steps") {
       std::string v;
       if (!next(v) || !gpuvm::hv_parse_u64(v.c_str(), opt.maxSteps)) {
@@ -164,12 +181,10 @@ int main(int argc, char** argv) {
     cudaFreeHost(hostRam);
     return rc;
   }
+  const int nvcpus = opt.vcpus;
 
-  // VRAM page cache for guest RAM. Guest RAM stays canonical in host RAM; the
-  // GPU executes against a VRAM mirror and only the dirty pages are refreshed
-  // (host->VRAM, from host device writes) and written back (VRAM->host, from
-  // guest stores) at every slice boundary. Guest stores mark pages via the
-  // dirty_map pointer handed to the device state.
+  // VRAM page cache for guest RAM (opt-in). Guest RAM stays canonical in host
+  // RAM; only dirty pages are refreshed/written back at each slice boundary.
   uint64_t nRamPages = (uint64_t)opt.ramSize >> 12;
   uint8_t* vramMirror = nullptr;
   uint8_t* devDirty = nullptr;
@@ -183,10 +198,12 @@ int main(int argc, char** argv) {
     vm.m.host_dirty_map = hostDirty.data();
   }
 
-  gpuvm::A64State* deviceState = nullptr;
+  gpuvm::A64State* deviceStates = nullptr;
   uint64_t* deviceSteps = nullptr;
-  CUDA_CHECK(cudaMalloc((void**)&deviceState, sizeof(gpuvm::A64State)));
-  CUDA_CHECK(cudaMalloc((void**)&deviceSteps, sizeof(uint64_t)));
+  CUDA_CHECK(cudaMalloc((void**)&deviceStates, (size_t)nvcpus * sizeof(gpuvm::A64State)));
+  CUDA_CHECK(cudaMalloc((void**)&deviceSteps, (size_t)nvcpus * sizeof(uint64_t)));
+  std::vector<gpuvm::A64State> hostStates((size_t)nvcpus);
+  std::vector<uint64_t> hostSteps((size_t)nvcpus, 0);
 
   uint64_t totalSteps = 0;
   bool stop = false;
@@ -199,10 +216,10 @@ int main(int argc, char** argv) {
   cudaEvent_t evStart, evStop;
   CUDA_CHECK(cudaEventCreate(&evStart));
   CUDA_CHECK(cudaEventCreate(&evStop));
-  vm.tick_events(0);
+  for (int i = 0; i < nvcpus; ++i) vm.tick_events(i, 0);
 
   while (!stop && !vm.m.power_off && !vm.m.reset_requested && totalSteps < opt.maxSteps) {
-    // Host -> guest serial input (PL011 RX), same semantics as hv/hv.
+    // Host -> guest serial input (PL011 RX).
     if (stdinOpen) {
       struct pollfd pfd;
       pfd.fd = 0;
@@ -211,21 +228,17 @@ int main(int argc, char** argv) {
       while (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
         uint8_t buf[64];
         ssize_t n = ::read(0, buf, sizeof buf);
-        if (n <= 0) {
-          stdinOpen = false;
-          break;
-        }
+        if (n <= 0) { stdinOpen = false; break; }
         for (ssize_t i = 0; i < n; ++i) vm.m.uart_inject(buf[i]);
         if (n < (ssize_t)sizeof buf) break;
       }
       if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) stdinOpen = false;
     }
+
     uint64_t budget = opt.maxSteps - totalSteps;
     if (budget > gpuSlice) budget = gpuSlice;
 
-    // Refresh VRAM cache with host-dirtied pages (device model DMA writes).
-    // Dirty pages are batched into contiguous runs to avoid per-page copy
-    // launch overhead.
+    // Refresh VRAM cache with host-dirtied pages.
     if (useVramCache) {
       uint64_t i = 0;
       while (i < nRamPages) {
@@ -239,29 +252,42 @@ int main(int argc, char** argv) {
       }
     }
 
-    gpuvm::A64State devCopy = vm.s;
-    devCopy.ram = useVramCache ? vramMirror : devRam;
-    devCopy.dirty_map = useVramCache ? devDirty : nullptr;
-    CUDA_CHECK(cudaMemcpy(deviceState, &devCopy, sizeof(gpuvm::A64State),
-                          cudaMemcpyHostToDevice));
+    // Build the device state array for all vCPUs.
+    for (int i = 0; i < nvcpus; ++i) {
+      hostStates[(size_t)i] = vm.vcpu(i);
+      hostStates[(size_t)i].ram = useVramCache ? vramMirror : devRam;
+      hostStates[(size_t)i].dirty_map = useVramCache ? devDirty : nullptr;
+    }
+    CUDA_CHECK(cudaMemcpy(deviceStates, hostStates.data(),
+                          (size_t)nvcpus * sizeof(gpuvm::A64State), cudaMemcpyHostToDevice));
 
     CUDA_CHECK(cudaEventRecord(evStart));
-    vcpu_sys_kernel<<<1, 1>>>(deviceState, budget, deviceSteps);
+    if (nvcpus == 1) {
+      vcpu_sys_kernel1<<<1, 1>>>(deviceStates, budget, deviceSteps);
+    } else {
+      int threads = 32;
+      int blocks = (nvcpus + threads - 1) / threads;
+      vcpu_sys_kernelN<<<blocks, threads>>>(deviceStates, nvcpus, budget, deviceSteps);
+    }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(evStop));
-    // Stream sync honors cudaDeviceScheduleBlockingSync; cudaEventSynchronize
-    // busy-spins the host CPU on this driver for the whole kernel runtime.
     CUDA_CHECK(cudaStreamSynchronize(0));
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, evStart, evStop));
     kernelMs += ms;
 
+    CUDA_CHECK(cudaMemcpy(hostSteps.data(), deviceSteps,
+                          (size_t)nvcpus * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(hostStates.data(), deviceStates,
+                          (size_t)nvcpus * sizeof(gpuvm::A64State), cudaMemcpyDeviceToHost));
+
     uint64_t ran = 0;
-    CUDA_CHECK(cudaMemcpy(&ran, deviceSteps, sizeof(uint64_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(&vm.s, deviceState, sizeof(gpuvm::A64State),
-                          cudaMemcpyDeviceToHost));
-    vm.s.ram = hostRam;
-    vm.s.dirty_map = nullptr;
+    for (int i = 0; i < nvcpus; ++i) {
+      ran += hostSteps[(size_t)i];
+      vm.vcpu(i) = hostStates[(size_t)i];
+      vm.vcpu(i).ram = hostRam;
+      vm.vcpu(i).dirty_map = nullptr;
+    }
 
     // Write back guest-dirtied pages from VRAM to canonical host RAM.
     if (useVramCache) {
@@ -280,37 +306,39 @@ int main(int argc, char** argv) {
     }
 
     totalSteps += ran;
-    if (ran == 0) break;
+    if (ran == 0) {
+      // All vCPUs are off or nothing ran; avoid a hot spin.
+      usleep(500);
+    }
 
     auto nowWall = std::chrono::steady_clock::now();
     if (nowWall - lastTelemetry >= std::chrono::seconds(1)) {
       double dt = std::chrono::duration<double>(nowWall - lastTelemetry).count();
       double mips = dt > 0 ? ((double)(totalSteps - lastTelemetrySteps) / dt) / 1e6 : 0.0;
-      // Fraction of wall time this VM's CUDA kernels were actually executing on
-      // the GPU (not "all GPU cores busy"; one vCPU = one CUDA thread).
       double gpuBusy = dt > 0 ? ((kernelMs - lastTelemetryKernelMs) / (dt * 1000.0)) * 100.0 : 0.0;
       if (gpuBusy < 0.0) gpuBusy = 0.0;
       if (gpuBusy > 100.0) gpuBusy = 100.0;
       fprintf(stderr,
               "gpuvm-sys: telemetry steps=%llu mips=%.2f pc=0x%llx el=%u exc=%llu undef=%llu uart=%zu "
-              "disk_read=%llu disk_write=%llu gpu_busy=%.1f\n",
+              "disk_read=%llu disk_write=%llu gpu_busy=%.1f cpus=%d\n",
               (unsigned long long)totalSteps, mips, (unsigned long long)vm.s.pc, vm.s.el,
               (unsigned long long)vm.s.exc_count, (unsigned long long)vm.s.undef_count,
               vm.m.uart.log.size(), (unsigned long long)vm.m.disk_read_bytes,
-              (unsigned long long)vm.m.disk_write_bytes, gpuBusy);
+              (unsigned long long)vm.m.disk_write_bytes, gpuBusy, nvcpus);
       lastTelemetry = nowWall;
       lastTelemetrySteps = totalSteps;
       lastTelemetryKernelMs = kernelMs;
     }
 
-    if (vm.s.trap == gpuvm::TRAP_NONE) {
-      // Slice budget exhausted without a trap: service timers/devices/IRQ.
-      vm.tick_events(0);
-      continue;
+    // Service traps and timers for every running vCPU.
+    for (int i = 0; i < nvcpus; ++i) {
+      if (!vm.vcpu(i).running) continue;
+      if (vm.vcpu(i).trap != gpuvm::TRAP_NONE) {
+        if (!vm.handle_trap(i)) { stop = true; break; }
+      } else {
+        vm.tick_events(i, totalSteps);
+      }
     }
-    // Host trap (MMIO / WFI / PSCI / fault). handle_trap() retires it and
-    // calls tick_events(), so IRQ lines are up to date for the next slice.
-    if (!vm.handle_trap()) stop = true;
   }
 
   CUDA_CHECK(cudaEventDestroy(evStart));
@@ -320,9 +348,9 @@ int main(int argc, char** argv) {
   double mips = kernelMs > 0 ? ((double)totalSteps / (kernelMs / 1000.0)) / 1e6 : 0.0;
   fprintf(stderr,
           "gpuvm-sys: backend=cuda-zero-copy steps=%llu kernel_ms=%.3f wall_ms=%.3f "
-          "kernel_mips=%.2f slice=%llu\n",
+          "kernel_mips=%.2f slice=%llu cpus=%d\n",
           (unsigned long long)totalSteps, kernelMs, wallMs, mips,
-          (unsigned long long)gpuSlice);
+          (unsigned long long)gpuSlice, nvcpus);
 #if defined(GPUVM_PROFILE)
   if (totalSteps > 0) {
     double per = (double)vm.s.prof_total_cycles / (double)totalSteps;
@@ -340,7 +368,7 @@ int main(int argc, char** argv) {
   vm.cleanup();
 
   cudaFree(deviceSteps);
-  cudaFree(deviceState);
+  cudaFree(deviceStates);
   if (vramMirror) cudaFree(vramMirror);
   if (devDirty) cudaFree(devDirty);
   cudaFreeHost(hostRam);

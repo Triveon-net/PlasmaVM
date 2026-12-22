@@ -64,6 +64,8 @@ struct A64State {
   uint32_t trap;
   uint32_t trap_imm;
   uint64_t fault_addr;
+  uint32_t cpu_id;   // MPIDR Aff0 for this vCPU (0 = boot CPU)
+  uint32_t running;  // 1 = powered on and should execute (PSCI CPU_ON/CPU_OFF)
   uint8_t* ram;
   uint64_t ram_base;
   uint64_t ram_size;
@@ -173,6 +175,8 @@ GPUVM_HD void a64_init(A64State& s) {
   s.trap = TRAP_NONE;
   s.trap_imm = 0;
   s.fault_addr = 0;
+  s.cpu_id = 0;
+  s.running = 0;
   s.ram = nullptr;
   s.ram_base = 0;
   s.ram_size = 0;
@@ -3346,7 +3350,7 @@ GPUVM_HD bool a64_step(A64State& s) {
       return true;
     }
     if (syskey == sysreg_key(3, 0, 0, 0, 5)) { // MPIDR_EL1
-      if (L) write_gpr(s, rt, 0x80000000ULL, false, true);
+      if (L) write_gpr(s, rt, 0x80000000ULL | (uint64_t)(s.cpu_id & 0xFFu), false, true);
       return true;
     }
     if (syskey == sysreg_key(3, 3, 0, 0, 1)) { // CTR_EL0

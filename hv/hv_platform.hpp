@@ -46,7 +46,7 @@ inline uint64_t hv_now_ns() {
 
 inline std::vector<uint8_t> build_dtb(Machine& m, uint64_t ram_size, uint64_t dtb_addr,
                                       uint64_t initrd_addr, uint64_t initrd_end,
-                                      const std::string& bootargs) {
+                                      const std::string& bootargs, int cpu_count) {
   FdtBuilder f;
   f.begin_node(""); // root
   f.prop_u32("#address-cells", 2);
@@ -72,12 +72,16 @@ inline std::vector<uint8_t> build_dtb(Machine& m, uint64_t ram_size, uint64_t dt
   f.begin_node("cpus");
   f.prop_u32("#address-cells", 1);
   f.prop_u32("#size-cells", 0);
-  f.begin_node("cpu@0");
-  f.prop_string("device_type", "cpu");
-  f.prop_string("compatible", "arm,cortex-a72");
-  f.prop_u32("reg", 0);
-  f.prop_string("enable-method", "psci");
-  f.end_node();
+  for (int i = 0; i < cpu_count; ++i) {
+    char cpuname[32];
+    snprintf(cpuname, sizeof(cpuname), "cpu@%d", i);
+    f.begin_node(cpuname);
+    f.prop_string("device_type", "cpu");
+    f.prop_string("compatible", "arm,cortex-a72");
+    f.prop_u32("reg", (uint32_t)i);
+    f.prop_string("enable-method", "psci");
+    f.end_node();
+  }
   f.end_node();
 
   	f.begin_node("memory@40000000");
@@ -140,57 +144,12 @@ inline std::vector<uint8_t> build_dtb(Machine& m, uint64_t ram_size, uint64_t dt
   return f.finish();
 }
 
-inline void handle_psci(A64State& s, Machine& m) {
-  uint64_t fn = s.x[0];
-  uint32_t low = (uint32_t)(fn & 0xFFFFu);
-  bool known = ((fn & 0xFFFF0000ULL) == 0x84000000ULL) ||
-               ((fn & 0xFFFF0000ULL) == 0xC4000000ULL);
-  uint64_t ret = (uint64_t)-1; // NOT_SUPPORTED
-  if (known) {
-    switch (low) {
-      case 0: ret = 0x00010000ULL; break; // PSCI_VERSION 1.0
-      case 1: ret = 0; break;            // CPU_SUSPEND
-      case 2: ret = 0; break;            // CPU_OFF
-      case 3: {                          // CPU_ON
-        uint64_t target = s.x[1];
-        if (target == 0) ret = (uint64_t)-4; // ALREADY_ON
-        else ret = (uint64_t)-2;             // INVALID_PARAMS
-        break;
-      }
-      case 4: { // AFFINITY_INFO
-        uint64_t target = s.x[1];
-        ret = (target == 0) ? 0ULL : (uint64_t)-2; // 0 = ON
-        break;
-      }
-      case 6: ret = 2; break; // MIGRATE_INFO_TYPE: no secure OS
-      case 8: // SYSTEM_OFF
-        m.power_off = true;
-        m.exit_code = 0;
-        ret = 0;
-        break;
-      case 9: // SYSTEM_RESET
-        m.reset_requested = true;
-        ret = 0;
-        break;
-      case 10: { // FEATURES
-        uint64_t q = s.x[1];
-        uint32_t qf = (uint32_t)(q & 0xFFFFu);
-        bool ok = (qf == 8 || qf == 9 || qf == 10);
-        ret = ok ? 0ULL : (uint64_t)-1;
-        break;
-      }
-      default: ret = (uint64_t)-1; break;
-    }
-  }
-  s.x[0] = ret;
-  if (!m.power_off && !m.reset_requested) s.pc += 4;
-}
-
 struct HvOptions {
   std::string kernelPath, initrdPath, diskPath, bootargs;
   std::string dtbOut, uartLogPath;
   uint64_t ramSize = 512ULL * 1024 * 1024;
   uint64_t maxSteps = 500000000ULL;
+  int vcpus = 1;
   bool trace = false, quietUart = false, wantRng = false, wantNet = false;
   std::vector<std::string> hostfwds;
   bool bootargsSet = false;
@@ -208,15 +167,19 @@ struct HvVm {
   uint8_t* externalRam = nullptr;
   uint8_t* ramPtr = nullptr;
   Machine m;
-  A64State s;
+  A64State s;                 // vCPU 0 (boot CPU)
+  std::vector<A64State> extra; // vCPUs 1..N-1
   SlirpBackend* slirp = nullptr;
   uint64_t t0 = 0;
   uint64_t wfiCount = 0;
   bool verbose_trap_log = true;
 
+  A64State& vcpu(int i) { return i == 0 ? s : extra[(size_t)(i - 1)]; }
+
   int init();
-  void tick_events(uint64_t step_phase);
-  bool handle_trap();
+  void tick_events(int cpu, uint64_t step_phase);
+  bool handle_trap(int cpu);
+  bool psci(A64State& cs);
   void finish_stats(const char* label, uint64_t steps, double vcpu_ms, double wall_ms,
                     double mips);
   void cleanup();

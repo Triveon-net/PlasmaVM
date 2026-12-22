@@ -57,6 +57,11 @@ int HvVm::init() {
   m.ram_size = opt.ramSize;
   m.uart.output = !opt.quietUart;
 
+  if (opt.vcpus < 1) opt.vcpus = 1;
+  m.cpu_count = opt.vcpus;
+  m.gic.set_cpu_count((unsigned)opt.vcpus);
+  extra.resize((size_t)(opt.vcpus > 1 ? opt.vcpus - 1 : 0));
+
   if (!opt.diskPath.empty()) {
     if (!m.add_virtio_blk(opt.diskPath, false)) {
       fprintf(stderr, "hv: cannot open disk %s: %s\n", opt.diskPath.c_str(), strerror(errno));
@@ -108,7 +113,8 @@ int HvVm::init() {
     opt.bootargs += wc;
   }
 
-  std::vector<uint8_t> dtb = build_dtb(m, opt.ramSize, dtbAddr, initrdAddr, initrdEnd, opt.bootargs);
+  std::vector<uint8_t> dtb = build_dtb(m, opt.ramSize, dtbAddr, initrdAddr, initrdEnd,
+                                         opt.bootargs, opt.vcpus);
   if (dtb.size() > 0x70000) {
     fprintf(stderr, "hv: DTB too large (%zu)\n", dtb.size());
     return 2;
@@ -138,52 +144,126 @@ int HvVm::init() {
             m.vdev[i].disk_fd >= 0 ? m.vdev[i].disk_path.c_str() : "");
   }
 
-  a64_init(s);
-  s.sys_mode = 1;
-  s.el = 1;
-  s.sp_sel = 1;
-  s.daif = 0xFu;
-  s.ram = ramPtr;
-  s.ram_base = GPUVM_RAM_BASE;
-  s.ram_size = opt.ramSize;
+  for (int i = 0; i < opt.vcpus; ++i) {
+    A64State& st = vcpu(i);
+    a64_init(st);
+    st.sys_mode = 1;
+    st.el = 1;
+    st.sp_sel = 1;
+    st.daif = 0xFu;
+    st.ram = ramPtr;
+    st.ram_base = GPUVM_RAM_BASE;
+    st.ram_size = opt.ramSize;
+    st.cpu_id = (uint32_t)i;
+    st.sp_el1 = (GPUVM_RAM_BASE + opt.ramSize - 0x1000ULL) & ~0xFULL;
+    st.cntfrq_el0 = GPUVM_CNTFRQ;
+  }
   s.pc = kernelEntry;
   s.x[0] = dtbAddr;
-  s.sp_el1 = (GPUVM_RAM_BASE + opt.ramSize - 0x1000ULL) & ~0xFULL;
-  s.cntfrq_el0 = GPUVM_CNTFRQ;
+  s.running = 1;
   t0 = hv_now_ns();
-  m.update_timer(s, 0);
-  m.sync_irq(s);
+  for (int i = 0; i < opt.vcpus; ++i) {
+    m.update_timer(vcpu(i), i, 0);
+    m.sync_irq(vcpu(i), i);
+  }
   return 0;
+}
+
+// PSCI conduit (SMC/HVC). CPU_ON/CPU_OFF/AFFINITY_INFO manage secondary vCPUs;
+// returns false on fatal internal error (not expected).
+bool HvVm::psci(A64State& cs) {
+  uint64_t fn = cs.x[0];
+  uint32_t low = (uint32_t)(fn & 0xFFFFu);
+  bool known = ((fn & 0xFFFF0000ULL) == 0x84000000ULL) ||
+               ((fn & 0xFFFF0000ULL) == 0xC4000000ULL);
+  uint64_t ret = (uint64_t)-1; // NOT_SUPPORTED
+  if (known) {
+    switch (low) {
+      case 0: ret = 0x00010000ULL; break; // PSCI_VERSION 1.0
+      case 1: ret = 0; break;            // CPU_SUSPEND (idle, treated as no-op)
+      case 2: {                          // CPU_OFF (self)
+        cs.running = 0;
+        ret = 0;
+        break;
+      }
+      case 3: {                          // CPU_ON
+        uint64_t target = cs.x[1];
+        if (target == 0) {
+          ret = (uint64_t)-4;            // ALREADY_ON
+        } else if (target >= (uint64_t)m.cpu_count) {
+          ret = (uint64_t)-2;            // INVALID_PARAMS
+        } else if (vcpu((int)target).running) {
+          ret = (uint64_t)-4;            // ALREADY_ON
+        } else {
+          A64State& st = vcpu((int)target);
+          st.pc = cs.x[2];
+          st.x[0] = cs.x[3];
+          st.trap = TRAP_NONE;
+          st.running = 1;
+          ret = 0;
+        }
+        break;
+      }
+      case 4: { // AFFINITY_INFO: 0 = ON, 1 = OFF
+        uint64_t target = cs.x[1];
+        if (target >= (uint64_t)m.cpu_count) ret = (uint64_t)-2;
+        else ret = vcpu((int)target).running ? 0ULL : 1ULL;
+        break;
+      }
+      case 6: ret = 2; break; // MIGRATE_INFO_TYPE: no secure OS
+      case 8: // SYSTEM_OFF
+        m.power_off = true;
+        m.exit_code = 0;
+        ret = 0;
+        break;
+      case 9: // SYSTEM_RESET
+        m.reset_requested = true;
+        ret = 0;
+        break;
+      case 10: { // FEATURES
+        uint64_t q = cs.x[1];
+        uint32_t qf = (uint32_t)(q & 0xFFFFu);
+        bool ok = (qf == 8 || qf == 9 || qf == 10);
+        ret = ok ? 0ULL : (uint64_t)-1;
+        break;
+      }
+      default: ret = (uint64_t)-1; break;
+    }
+  }
+  cs.x[0] = ret;
+  if (!m.power_off && !m.reset_requested) cs.pc += 4;
+  return true;
 }
 
 // Periodic host-side servicing: timers, slirp sockets, GIC -> vCPU IRQ line.
 
-void HvVm::tick_events(uint64_t step_phase) {
+void HvVm::tick_events(int cpu, uint64_t step_phase) {
   uint64_t ns = hv_now_ns() - t0;
-  m.update_timer(s, ns);
+  m.update_timer(vcpu(cpu), cpu, ns);
 #ifdef GPUVM_HAVE_SLIRP
-  if (slirp && (step_phase & 0xFFFu) == 0) slirp->tick();
+  if (slirp && cpu == 0 && (step_phase & 0xFFFu) == 0) slirp->tick();
 #else
   (void)step_phase;
 #endif
-  m.sync_irq(s);
+  m.sync_irq(vcpu(cpu), cpu);
 }
 
 // Handles a trap reported by the vCPU step loop. Returns false when the VM
 // should stop (shutdown request or fatal host trap).
 
-bool HvVm::handle_trap() {
+bool HvVm::handle_trap(int cpu) {
+  A64State& s = vcpu(cpu);
   if (s.trap == TRAP_NONE) return true;
   if (s.trap == TRAP_MMIO) {
     if (s.mmio_write) {
-      if (!m.mmio_write(s.mmio_pa, s.mmio_size, s.mmio_val) && !m.quiet) {
+      if (!m.mmio_write(cpu, s.mmio_pa, s.mmio_size, s.mmio_val) && !m.quiet) {
         fprintf(stderr, "hv: unhandled MMIO write pa=0x%llx size=%u val=0x%llx pc=0x%llx\n",
                 (unsigned long long)s.mmio_pa, s.mmio_size,
                 (unsigned long long)s.mmio_val, (unsigned long long)s.insn_pc);
       }
     } else {
       uint64_t val = 0;
-      if (!m.mmio_read(s.mmio_pa, s.mmio_size, val) && !m.quiet) {
+      if (!m.mmio_read(cpu, s.mmio_pa, s.mmio_size, val) && !m.quiet) {
         fprintf(stderr, "hv: unhandled MMIO read pa=0x%llx size=%u pc=0x%llx\n",
                 (unsigned long long)s.mmio_pa, s.mmio_size,
                 (unsigned long long)s.insn_pc);
@@ -192,7 +272,7 @@ bool HvVm::handle_trap() {
     }
     s.mmio_done = 1;
     s.trap = TRAP_NONE;
-    tick_events(0x1000u); // force a slirp tick too
+    tick_events(cpu, 0x1000u); // force a slirp tick too
     return true;
   }
   if (s.trap == TRAP_WFI) {
@@ -202,7 +282,7 @@ bool HvVm::handle_trap() {
               "hv: WFI pc=0x%llx el=%u daif=0x%x irq_line=%u gic_pend=%d ctl=%u "
               "cval=%llu ctl_p=%u cval_v=%llu now_ns=%llu exc=%llu undef=%llu uart=%zu\n",
               (unsigned long long)s.pc, s.el, s.daif, s.irq_line,
-              m.gic.has_pending() ? 1 : 0, s.cntp_ctl_el0,
+              m.gic.has_pending((unsigned)cpu) ? 1 : 0, s.cntp_ctl_el0,
               (unsigned long long)s.cntp_cval_el0, s.cntv_ctl_el0,
               (unsigned long long)s.cntv_cval_el0, (unsigned long long)ns,
               (unsigned long long)s.exc_count, (unsigned long long)s.undef_count,
@@ -211,16 +291,16 @@ bool HvVm::handle_trap() {
     ++wfiCount;
     s.trap = TRAP_NONE;
     s.pc += 4; // retire WFI (wakeup is modeled at instruction boundaries)
-    tick_events(0x1000u);
+    tick_events(cpu, 0x1000u);
     if (!s.irq_line) {
       usleep(200);
     }
     return true;
   }
   if (s.trap == TRAP_HVC || s.trap == TRAP_SMC) {
-    handle_psci(s, m);
+    if (!psci(s)) { m.exit_code = 3; return false; }
     s.trap = TRAP_NONE;
-    tick_events(0x1000u);
+    tick_events(cpu, 0x1000u);
     return true;
   }
   fprintf(stderr, "hv: host trap=%u pc=0x%llx fault=0x%llx imm=0x%x\n", s.trap,

@@ -44,6 +44,13 @@ int main(int argc, char** argv) {
         fprintf(stderr, "bad --ram-mb\n"); return 2;
       }
       opt.ramSize *= 1024 * 1024;
+    } else if (a == "--vcpus") {
+      std::string v;
+      uint64_t vc = 0;
+      if (!next(v) || !hv_parse_u64(v.c_str(), vc) || vc < 1 || vc > 256) {
+        fprintf(stderr, "bad --vcpus\n"); return 2;
+      }
+      opt.vcpus = (int)vc;
     } else if (a == "--max-steps") {
       std::string v;
       if (!next(v) || !hv_parse_u64(v.c_str(), opt.maxSteps)) {
@@ -86,7 +93,6 @@ int main(int argc, char** argv) {
   int rc = vm.init();
   if (rc != 0) return rc;
 
-  A64State& s = vm.s;
   Machine& m = vm.m;
   uint64_t t0 = vm.t0;
   uint64_t steps = 0;
@@ -98,10 +104,21 @@ int main(int argc, char** argv) {
   bool trace = opt.trace;
   bool stdinOpen = true;
 
+  int curCpu = 0;
+  const uint64_t kSlice = 512; // guest instructions per vCPU before switching
   while (!stop && !m.power_off && !m.reset_requested && steps < opt.maxSteps) {
+    int cpu = -1;
+    for (int k = 0; k < opt.vcpus; ++k) {
+      int c = (curCpu + k) % opt.vcpus;
+      if (vm.vcpu(c).running) { cpu = c; break; }
+    }
+    if (cpu < 0) { usleep(200); curCpu = 0; continue; }
+    curCpu = (cpu + 1) % opt.vcpus;
+    A64State& s = vm.vcpu(cpu);
+
     if ((steps & 0x3FFu) == 0) {
-      vm.tick_events(steps);
-      if (stdinOpen) {
+      vm.tick_events(cpu, steps);
+      if (cpu == 0 && stdinOpen) {
         struct pollfd pfd;
         pfd.fd = 0;
         pfd.events = POLLIN;
@@ -109,10 +126,7 @@ int main(int argc, char** argv) {
         while (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
           uint8_t buf[64];
           ssize_t n = ::read(0, buf, sizeof buf);
-          if (n <= 0) {
-            stdinOpen = false;
-            break;
-          }
+          if (n <= 0) { stdinOpen = false; break; }
           for (ssize_t i = 0; i < n; ++i) vm.m.uart_inject(buf[i]);
           if (n < (ssize_t)sizeof buf) break;
         }
@@ -133,50 +147,50 @@ int main(int argc, char** argv) {
         lastTelemetrySteps = steps;
       }
     }
-    uint64_t excBefore = s.exc_count;
-    if (trace && steps < 200) {
-      fprintf(stderr, "[hv %llu] pc=0x%llx el=%u sp=0x%llx trap=%u\n",
-              (unsigned long long)steps, (unsigned long long)s.pc, s.el,
-              (unsigned long long)read_sp(s), s.trap);
-    }
-    bool cont = a64_step(s);
-    ++steps;
-    if (s.undef_count != lastUndefCount) {
-      lastUndefCount = s.undef_count;
-      if (lastUndefCount <= 30) {
-        fprintf(stderr, "hv: UNDEF #%llu inst=0x%08x pc=0x%llx el=%u\n",
-                (unsigned long long)s.undef_count, s.undef_inst,
-                (unsigned long long)s.undef_pc, s.el);
+
+    for (uint64_t sl = 0; sl < kSlice && steps < opt.maxSteps; ++sl) {
+      uint64_t excBefore = s.exc_count;
+      if (trace && steps < 200) {
+        fprintf(stderr, "[hv %llu cpu=%d] pc=0x%llx el=%u sp=0x%llx trap=%u\n",
+                (unsigned long long)steps, cpu, (unsigned long long)s.pc, s.el,
+                (unsigned long long)read_sp(s), s.trap);
       }
-    }
-    if (s.exc_count != lastExcCount) {
-      lastExcCount = s.exc_count;
-      if (lastExcCount <= 30 && s.undef_count == 0) {
-        fprintf(stderr, "hv: EXC #%llu esr=0x%08x elr=0x%llx far=0x%llx\n",
+      bool cont = a64_step(s);
+      ++steps;
+      if (s.undef_count != lastUndefCount) {
+        lastUndefCount = s.undef_count;
+        if (lastUndefCount <= 30) {
+          fprintf(stderr, "hv: UNDEF #%llu inst=0x%08x pc=0x%llx el=%u cpu=%d\n",
+                  (unsigned long long)s.undef_count, s.undef_inst,
+                  (unsigned long long)s.undef_pc, s.el, cpu);
+        }
+      }
+      if (s.exc_count != lastExcCount) {
+        lastExcCount = s.exc_count;
+        if (lastExcCount <= 30 && s.undef_count == 0) {
+          fprintf(stderr, "hv: EXC #%llu esr=0x%08x elr=0x%llx far=0x%llx cpu=%d\n",
+                  (unsigned long long)s.exc_count, s.exc_last_esr,
+                  (unsigned long long)s.exc_last_elr, (unsigned long long)s.exc_last_far, cpu);
+        }
+      }
+      if ((steps % 10000000ULL) == 0) {
+        fprintf(stderr, "hv: progress steps=%llu pc=0x%llx el=%u exc=%llu undef=%llu uart=%zu cpu=%d\n",
+                (unsigned long long)steps, (unsigned long long)s.pc, s.el,
+                (unsigned long long)s.exc_count, (unsigned long long)s.undef_count,
+                m.uart.log.size(), cpu);
+      }
+      if (trace && s.exc_count != excBefore) {
+        fprintf(stderr,
+                "[hv] EXC #%llu esr=0x%08x elr=0x%llx far=0x%llx vec=0x%llx -> pc=0x%llx\n",
                 (unsigned long long)s.exc_count, s.exc_last_esr,
-                (unsigned long long)s.exc_last_elr, (unsigned long long)s.exc_last_far);
+                (unsigned long long)s.exc_last_elr, (unsigned long long)s.exc_last_far,
+                (unsigned long long)s.exc_last_vec, (unsigned long long)s.pc);
       }
+      if (cont) continue;
+      if (s.trap == TRAP_NONE) continue; // exception delivered internally
+      if (!vm.handle_trap(cpu)) { stop = true; }
+      break;
     }
-    if ((steps % 10000000ULL) == 0) {
-      fprintf(stderr, "hv: progress steps=%llu pc=0x%llx el=%u exc=%llu undef=%llu uart=%zu\n",
-              (unsigned long long)steps, (unsigned long long)s.pc, s.el,
-              (unsigned long long)s.exc_count, (unsigned long long)s.undef_count,
-              m.uart.log.size());
-    }
-    if (trace && s.exc_count != excBefore) {
-      fprintf(stderr,
-              "[hv] EXC #%llu esr=0x%08x elr=0x%llx far=0x%llx vec=0x%llx -> pc=0x%llx "
-              "sctlr=0x%llx ttbr0=0x%llx ttbr1=0x%llx tcr=0x%llx vbar=0x%llx spsr=0x%llx\n",
-              (unsigned long long)s.exc_count, s.exc_last_esr,
-              (unsigned long long)s.exc_last_elr, (unsigned long long)s.exc_last_far,
-              (unsigned long long)s.exc_last_vec, (unsigned long long)s.pc,
-              (unsigned long long)s.sctlr_el1, (unsigned long long)s.ttbr0_el1,
-              (unsigned long long)s.ttbr1_el1, (unsigned long long)s.tcr_el1,
-              (unsigned long long)s.vbar_el1, (unsigned long long)(s.spsr_el1 & 0xFFFFFFFFULL));
-    }
-    if (cont) continue;
-    if (s.trap == TRAP_NONE) continue; // exception delivered internally
-    if (!vm.handle_trap()) stop = true;
   }
 
   uint64_t elapsed = hv_now_ns() - t0;

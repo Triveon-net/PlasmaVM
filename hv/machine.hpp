@@ -54,116 +54,171 @@ inline void gpuvm_wr64(uint8_t* p, uint64_t v) { memcpy(p, &v, 8); }
 inline void gpuvm_wr32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
 inline void gpuvm_wr16(uint8_t* p, uint16_t v) { memcpy(p, &v, 2); }
 
-// ---------------- GICv2 (distributor + CPU interface, uniprocessor) ----------------
+// ---------------- GICv2 (distributor + per-CPU interface) ----------------
+
+static constexpr unsigned GIC_MAX_IRQ = 128;
+static constexpr unsigned GIC_NWORDS = GIC_MAX_IRQ / 32;
+
+// Per-CPU GIC CPU-interface state (banked registers + per-CPU active/pending
+// for SGI/PPI). SPIs (IRQ 32+) are distributor-global and routed by target[].
+struct GicCpu {
+  uint32_t ctl = 0;   // GICC_CTLR
+  uint32_t pmr = 0, bpr = 0, abpr = 0;
+  uint32_t active[GIC_NWORDS] = {};
+  uint32_t pending[GIC_NWORDS] = {};  // SGI(0-15)/PPI(16-31)/delivered-SPI pending
+  uint32_t level[GIC_NWORDS] = {};    // PPI(16-31) private level
+};
 
 struct Gic {
-  static constexpr unsigned MAX_IRQ = 128;
-  static constexpr unsigned NWORDS = MAX_IRQ / 32;
+  uint32_t ctl = 0;                     // GICD_CTLR (distributor enable)
+  uint32_t enabled[GIC_NWORDS] = {};
+  uint32_t group[GIC_NWORDS] = {};
+  uint32_t priority[GIC_MAX_IRQ] = {};
+  uint8_t target[GIC_MAX_IRQ] = {};     // bitmask of CPUs (bit i = CPU i)
+  uint32_t config[GIC_MAX_IRQ / 16] = {};
+  uint32_t spi_level[GIC_NWORDS] = {};  // SPI(32+) shared level
+  uint32_t spi_pending[GIC_NWORDS] = {};// SPI(32+) shared pending
+  std::vector<GicCpu> cpus;
 
-  uint32_t ctl = 0;
-  uint32_t gicc_ctl = 0;
-  uint32_t pmr = 0;
-  uint32_t bpr = 0;
-  uint32_t abpr = 0;
-  uint32_t enabled[NWORDS] = {};
-  uint32_t pending[NWORDS] = {};
-  uint32_t active[NWORDS] = {};
-  uint32_t group[NWORDS] = {};
-  uint32_t level[NWORDS] = {};
-  uint8_t priority[MAX_IRQ] = {};
-  uint8_t target[MAX_IRQ] = {};
-  	uint32_t config[MAX_IRQ / 16] = {}; // 2 bits per IRQ, 16 IRQs per word
+  void set_cpu_count(unsigned n) {
+    cpus.resize(n > 0 ? n : 1);
+  }
 
   static uint32_t bit_of(unsigned irq) { return 1u << (irq & 31u); }
   bool enabled_bit(unsigned irq) const { return (enabled[irq >> 5] & bit_of(irq)) != 0; }
-  bool pending_bit(unsigned irq) const { return (pending[irq >> 5] & bit_of(irq)) != 0; }
-  bool active_bit(unsigned irq) const { return (active[irq >> 5] & bit_of(irq)) != 0; }
   bool group_is1(unsigned irq) const { return (group[irq >> 5] & bit_of(irq)) != 0; }
+  bool active_bit(unsigned cpu, unsigned irq) const { return (cpus[cpu].active[irq >> 5] & bit_of(irq)) != 0; }
+  bool pending_bit(unsigned cpu, unsigned irq) const {
+    if (irq < 32) return (cpus[cpu].pending[irq >> 5] & bit_of(irq)) != 0;
+    uint8_t t = target[irq];
+    if (t == 0) t = 1;  // default: route to CPU 0
+    if ((t & (1u << cpu)) == 0) return false;
+    return (spi_pending[irq >> 5] & bit_of(irq)) != 0;
+  }
+  bool level_bit(unsigned irq) const {
+    if (irq < 32) return false; // PPI handled per-CPU in pending/level
+    return (spi_level[irq >> 5] & bit_of(irq)) != 0;
+  }
 
-  void set_level(unsigned irq, bool high) {
-    if (irq >= MAX_IRQ) return;
+  // Deliver/clear a private (PPI) interrupt level on a specific CPU.
+  void set_ppi_level(unsigned cpu, unsigned irq, bool high) {
+    if (irq >= 32 || cpu >= cpus.size()) return;
+    GicCpu& c = cpus[cpu];
     uint32_t b = bit_of(irq);
     if (high) {
-      level[irq >> 5] |= b;
-      if (!active_bit(irq)) pending[irq >> 5] |= b;
+      c.level[irq >> 5] |= b;
+      if (!(c.active[irq >> 5] & b)) c.pending[irq >> 5] |= b;
     } else {
-      level[irq >> 5] &= ~b;
-      if (!active_bit(irq)) pending[irq >> 5] &= ~b;
+      c.level[irq >> 5] &= ~b;
+      if (!(c.active[irq >> 5] & b)) c.pending[irq >> 5] &= ~b;
     }
   }
 
-  int highest_pending() const {
+  // Deliver/clear a shared (SPI) interrupt level.
+  void set_spi_level(unsigned irq, bool high) {
+    if (irq < 32 || irq >= GIC_MAX_IRQ) return;
+    uint32_t b = bit_of(irq);
+    if (high) {
+      spi_level[irq >> 5] |= b;
+      spi_pending[irq >> 5] |= b;
+    } else {
+      spi_level[irq >> 5] &= ~b;
+      spi_pending[irq >> 5] &= ~b;
+    }
+  }
+
+  // Raise an SGI (IPI) to a specific CPU.
+  void send_sgi(unsigned cpu, unsigned sgi) {
+    if (sgi >= 16 || cpu >= cpus.size()) return;
+    GicCpu& c = cpus[cpu];
+    uint32_t b = bit_of(sgi);
+    if (!(c.active[sgi >> 5] & b)) c.pending[sgi >> 5] |= b;
+  }
+
+  int highest_pending(unsigned cpu) const {
+    if (cpu >= cpus.size()) return 1023;
+    const GicCpu& c = cpus[cpu];
     if ((ctl & 1u) == 0) return 1023;
-    if ((gicc_ctl & 1u) == 0 && (gicc_ctl & 2u) == 0) return 1023;
+    if ((c.ctl & 1u) == 0 && (c.ctl & 2u) == 0) return 1023;
     int best = -1;
     uint32_t best_prio = 0xFFFFFFFFu;
-    for (unsigned i = 0; i < MAX_IRQ; ++i) {
-      if (!pending_bit(i) || !enabled_bit(i) || active_bit(i)) continue;
+    for (unsigned i = 0; i < GIC_MAX_IRQ; ++i) {
+      if (!pending_bit(cpu, i) || !enabled_bit(i) || active_bit(cpu, i)) continue;
       bool grp = group_is1(i);
-      if (grp && (gicc_ctl & 2u) == 0) continue;
-      if (!grp && (gicc_ctl & 1u) == 0) continue;
+      if (grp && (c.ctl & 2u) == 0) continue;
+      if (!grp && (c.ctl & 1u) == 0) continue;
       uint32_t p = priority[i];
-      if (p >= pmr) continue;
-      if (p < best_prio) {
-        best_prio = p;
-        best = (int)i;
-      }
+      if (p >= c.pmr) continue;
+      if (p < best_prio) { best_prio = p; best = (int)i; }
     }
     return best < 0 ? 1023 : best;
   }
 
-  bool has_pending() const { return highest_pending() != 1023; }
+  bool has_pending(unsigned cpu) const { return highest_pending(cpu) != 1023; }
 
-  uint32_t ack() {
-    int irq = highest_pending();
-    if (irq == 1023) return 1023u;
+  uint32_t ack(unsigned cpu) {
+    int irq = highest_pending(cpu);
+    if (irq == 1023 || cpu >= cpus.size()) return 1023u;
     unsigned u = (unsigned)irq;
-    pending[u >> 5] &= ~bit_of(u);
-    active[u >> 5] |= bit_of(u);
-    return (uint32_t)u;
+    if (irq < 32) {
+      cpus[cpu].pending[u >> 5] &= ~bit_of(u);
+    } else {
+      spi_pending[u >> 5] &= ~bit_of(u);
+    }
+    cpus[cpu].active[u >> 5] |= bit_of(u);
+    return u;
   }
 
-  void eoi(unsigned irq) {
-    if (irq >= MAX_IRQ) return;
-    active[irq >> 5] &= ~bit_of(irq);
-    if (level[irq >> 5] & bit_of(irq)) pending[irq >> 5] |= bit_of(irq);
+  void eoi(unsigned cpu, unsigned irq) {
+    if (irq >= GIC_MAX_IRQ || cpu >= cpus.size()) return;
+    GicCpu& c = cpus[cpu];
+    c.active[irq >> 5] &= ~bit_of(irq);
+    if (irq < 32) {
+      if (c.level[irq >> 5] & bit_of(irq)) c.pending[irq >> 5] |= bit_of(irq);
+    } else if (spi_level[irq >> 5] & bit_of(irq)) {
+      spi_pending[irq >> 5] |= bit_of(irq);
+    }
   }
 
-  void deactivate(unsigned irq) {
-    if (irq >= MAX_IRQ) return;
-    active[irq >> 5] &= ~bit_of(irq);
+  void deactivate(unsigned cpu, unsigned irq) {
+    if (irq >= GIC_MAX_IRQ || cpu >= cpus.size()) return;
+    cpus[cpu].active[irq >> 5] &= ~bit_of(irq);
   }
 
   uint32_t read_dist(uint64_t off, unsigned size) {
     if (off < 0x1000) {
       if (off == 0x000) return ctl;
-      if (off == 0x004) return (uint32_t)((MAX_IRQ / 32 - 1) | (0u << 5)); // 1 CPU
+      if (off == 0x004) return (uint32_t)((GIC_NWORDS - 1) | ((cpus.size() - 1) << 5));
       if (off == 0x008) return 0x0102043B;
-      if (off >= 0x080 && off < 0x080 + NWORDS * 4) return group[(off - 0x080) / 4];
-      if (off >= 0x100 && off < 0x100 + NWORDS * 4) return enabled[(off - 0x100) / 4];
-      if (off >= 0x180 && off < 0x180 + NWORDS * 4) return enabled[(off - 0x180) / 4];
-      if (off >= 0x200 && off < 0x200 + NWORDS * 4) return pending[(off - 0x200) / 4];
-      if (off >= 0x280 && off < 0x280 + NWORDS * 4) return pending[(off - 0x280) / 4];
-      if (off >= 0x300 && off < 0x300 + NWORDS * 4) return active[(off - 0x300) / 4];
-      if (off >= 0x380 && off < 0x380 + NWORDS * 4) return active[(off - 0x380) / 4];
-      if (off >= 0x400 && off < 0x400 + MAX_IRQ) {
+      if (off >= 0x080 && off < 0x080 + GIC_NWORDS * 4) return group[(off - 0x080) / 4];
+      if (off >= 0x100 && off < 0x100 + GIC_NWORDS * 4) return enabled[(off - 0x100) / 4];
+      if (off >= 0x180 && off < 0x180 + GIC_NWORDS * 4) return enabled[(off - 0x180) / 4];
+      if (off >= 0x200 && off < 0x200 + GIC_NWORDS * 4) {
+        // pending: merge SPIs + (for banked view) leave SPIs; return SPI pending
+        uint32_t v = spi_pending[(off - 0x200) / 4];
+        return v;
+      }
+      if (off >= 0x280 && off < 0x280 + GIC_NWORDS * 4) return spi_pending[(off - 0x280) / 4];
+      if (off >= 0x300 && off < 0x300 + GIC_NWORDS * 4) return 0; // active is per-CPU
+      if (off >= 0x380 && off < 0x380 + GIC_NWORDS * 4) return 0;
+      if (off >= 0x400 && off < 0x400 + GIC_MAX_IRQ) {
         uint64_t idx = off - 0x400;
         uint32_t v = 0;
-        for (unsigned i = 0; i < size && idx + i < MAX_IRQ; ++i)
+        for (unsigned i = 0; i < size && idx + i < GIC_MAX_IRQ; ++i)
           v |= (uint32_t)priority[idx + i] << (8 * i);
         return v;
       }
-      if (off >= 0x800 && off < 0x800 + MAX_IRQ) {
+      if (off >= 0x800 && off < 0x800 + GIC_MAX_IRQ) {
         uint64_t idx = off - 0x800;
         if (idx < 32) return 0x01010101u;
         uint32_t v = 0;
-        for (unsigned i = 0; i < size && idx + i < MAX_IRQ; ++i) {
+        for (unsigned i = 0; i < size && idx + i < GIC_MAX_IRQ; ++i) {
           uint32_t t = target[idx + i] ? target[idx + i] : 1u;
           v |= t << (8 * i);
         }
         return v;
       }
-      if (off >= 0xc00 && off < 0xc00 + (MAX_IRQ / 16) * 4)
+      if (off >= 0xc00 && off < 0xc00 + (GIC_MAX_IRQ / 16) * 4)
         return config[(off - 0xc00) / 4];
       return 0;
     }
@@ -173,81 +228,62 @@ struct Gic {
   void write_dist(uint64_t off, unsigned size, uint32_t val) {
     (void)size;
     if (off >= 0x1000) return;
-    if (off == 0x000) {
-      ctl = val & 3u;
-      return;
-    }
-    if (off >= 0x080 && off < 0x080 + NWORDS * 4) {
-      group[(off - 0x080) / 4] = val;
-      return;
-    }
-    if (off >= 0x100 && off < 0x100 + NWORDS * 4) {
-      enabled[(off - 0x100) / 4] |= val;
-      return;
-    }
-    if (off >= 0x180 && off < 0x180 + NWORDS * 4) {
-      enabled[(off - 0x180) / 4] &= ~val;
-      return;
-    }
-    if (off >= 0x200 && off < 0x200 + NWORDS * 4) {
-      pending[(off - 0x200) / 4] |= val;
-      return;
-    }
-    if (off >= 0x280 && off < 0x280 + NWORDS * 4) {
-      pending[(off - 0x280) / 4] &= ~val;
-      return;
-    }
-    if (off >= 0x300 && off < 0x300 + NWORDS * 4) {
-      active[(off - 0x300) / 4] |= val;
-      return;
-    }
-    if (off >= 0x380 && off < 0x380 + NWORDS * 4) {
-      active[(off - 0x380) / 4] &= ~val;
-      return;
-    }
-    if (off >= 0x400 && off < 0x400 + MAX_IRQ) {
+    if (off == 0x000) { ctl = val & 3u; return; }
+    if (off >= 0x080 && off < 0x080 + GIC_NWORDS * 4) { group[(off - 0x080) / 4] = val; return; }
+    if (off >= 0x100 && off < 0x100 + GIC_NWORDS * 4) { enabled[(off - 0x100) / 4] |= val; return; }
+    if (off >= 0x180 && off < 0x180 + GIC_NWORDS * 4) { enabled[(off - 0x180) / 4] &= ~val; return; }
+    if (off >= 0x200 && off < 0x200 + GIC_NWORDS * 4) { spi_pending[(off - 0x200) / 4] |= val; return; }
+    if (off >= 0x280 && off < 0x280 + GIC_NWORDS * 4) { spi_pending[(off - 0x280) / 4] &= ~val; return; }
+    if (off >= 0x300 && off < 0x300 + GIC_NWORDS * 4) return; // active: read-only-ish
+    if (off >= 0x380 && off < 0x380 + GIC_NWORDS * 4) return;
+    if (off >= 0x400 && off < 0x400 + GIC_MAX_IRQ) {
       uint64_t idx = off - 0x400;
-      for (unsigned i = 0; i < 4 && idx + i < MAX_IRQ; ++i)
+      for (unsigned i = 0; i < 4 && idx + i < GIC_MAX_IRQ; ++i)
         priority[idx + i] = (uint8_t)((val >> (8 * i)) & 0xFF);
       return;
     }
-    if (off >= 0x800 && off < 0x800 + MAX_IRQ) {
+    if (off >= 0x800 && off < 0x800 + GIC_MAX_IRQ) {
       uint64_t idx = off - 0x800;
       if (idx < 32) return; // banked per-CPU for SGI/PPI
-      for (unsigned i = 0; i < 4 && idx + i < MAX_IRQ; ++i)
+      for (unsigned i = 0; i < 4 && idx + i < GIC_MAX_IRQ; ++i)
         target[idx + i] = (uint8_t)((val >> (8 * i)) & 0xFF);
       return;
     }
-    if (off >= 0xc00 && off < 0xc00 + (MAX_IRQ / 16) * 4) {
-      config[(off - 0xc00) / 4] = val;
-      return;
-    }
+    if (off >= 0xc00 && off < 0xc00 + (GIC_MAX_IRQ / 16) * 4) { config[(off - 0xc00) / 4] = val; return; }
     if (off == 0xf00) { // GICD_SGIR
       uint32_t filter = (val >> 24) & 3u;
       uint32_t list = (val >> 16) & 0xFFu;
       unsigned sgi = val & 0xFu;
-      if (filter == 0 && list == 0) return;
-      if (filter == 1 || (list & 1u)) {
-        pending[sgi >> 5] |= bit_of(sgi);
+      if (sgi >= 16) return;
+      if (filter == 0) {
+        for (unsigned cpu = 0; cpu < cpus.size(); ++cpu)
+          if (list & (1u << cpu)) send_sgi(cpu, sgi);
+      } else if (filter == 1) {
+        for (unsigned cpu = 0; cpu < cpus.size(); ++cpu) send_sgi(cpu, sgi);
+      } else if (filter == 2) {
+        for (unsigned cpu = 0; cpu < cpus.size(); ++cpu)
+          if (!(list & (1u << cpu))) send_sgi(cpu, sgi);
       }
       return;
     }
   }
 
-  uint32_t read_cpu(uint64_t off, unsigned size) {
+  uint32_t read_cpu(unsigned cpu, uint64_t off, unsigned size) {
     (void)size;
+    if (cpu >= cpus.size()) return 0;
+    GicCpu& c = cpus[cpu];
     switch (off) {
-      case 0x0000: return gicc_ctl;
-      case 0x0004: return pmr;
-      case 0x0008: return bpr;
-      case 0x000c: return ack(); // IAR
+      case 0x0000: return c.ctl;
+      case 0x0004: return c.pmr;
+      case 0x0008: return c.bpr;
+      case 0x000c: return ack(cpu); // IAR
       case 0x0010: return 0;
       case 0x0014: return 0; // RPR
-      case 0x0018: return (uint32_t)highest_pending();
-      case 0x001c: return abpr;
-      case 0x0020: return ack(); // AIAR
+      case 0x0018: return (uint32_t)highest_pending(cpu);
+      case 0x001c: return c.abpr;
+      case 0x0020: return ack(cpu); // AIAR
       case 0x0024: return 0;
-      case 0x0028: return (uint32_t)highest_pending();
+      case 0x0028: return (uint32_t)highest_pending(cpu);
       case 0x00d0: return 0;
       case 0x00e0: return 0;
       case 0x00fc: return 0x0201143B;
@@ -255,16 +291,18 @@ struct Gic {
     }
   }
 
-  void write_cpu(uint64_t off, unsigned size, uint32_t val) {
+  void write_cpu(unsigned cpu, uint64_t off, unsigned size, uint32_t val) {
     (void)size;
+    if (cpu >= cpus.size()) return;
+    GicCpu& c = cpus[cpu];
     switch (off) {
-      case 0x0000: gicc_ctl = val & 0x3FFu; return;
-      case 0x0004: pmr = val & 0xFFu; return;
-      case 0x0008: bpr = val & 7u; return;
-      case 0x0010: eoi(val); return; // EOIR
-      case 0x001c: abpr = val & 7u; return;
-      case 0x0024: eoi(val); return; // AEOIR
-      case 0x1000: deactivate(val); return; // DIR
+      case 0x0000: c.ctl = val & 0x3FFu; return;
+      case 0x0004: c.pmr = val & 0xFFu; return;
+      case 0x0008: c.bpr = val & 7u; return;
+      case 0x0010: eoi(cpu, val); return; // EOIR
+      case 0x001c: c.abpr = val & 7u; return;
+      case 0x0024: eoi(cpu, val); return; // AEOIR
+      case 0x1000: deactivate(cpu, val); return; // DIR
       default: return;
     }
   }
@@ -386,6 +424,7 @@ struct Machine {
   uint64_t ram_size = 0;
   uint8_t* ram = nullptr; // canonical host RAM
 
+  int cpu_count = 1;
   Gic gic;
   Pl011 uart;
   VirtioMmio vdev[GPUVM_VIRTIO_SLOTS];
@@ -510,41 +549,41 @@ struct Machine {
   }
 
   // ----- GIC helpers -----
-  void raise_irq(uint32_t irq) { gic.set_level(irq, true); }
-  void lower_irq(uint32_t irq) { gic.set_level(irq, false); }
+  void raise_irq(uint32_t irq) { gic.set_spi_level(irq, true); }
+  void lower_irq(uint32_t irq) { gic.set_spi_level(irq, false); }
 
   // Host -> guest serial input (PL011 RX).
   bool uart_inject(uint8_t c) {
     if (uart.rx.size() >= 4096) return false;
     uart.rx.push_back(c);
-    gic.set_level(GPUVM_UART_IRQ, uart.rx_irq_active());
+    gic.set_spi_level(GPUVM_UART_IRQ, uart.rx_irq_active());
     return true;
   }
-  void refresh_uart_irq() { gic.set_level(GPUVM_UART_IRQ, uart.rx_irq_active()); }
+  void refresh_uart_irq() { gic.set_spi_level(GPUVM_UART_IRQ, uart.rx_irq_active()); }
 
   static uint64_t ticks_from_ns(uint64_t ns) { return ns / 16ULL; }
 
-  void update_timer(A64State& s, uint64_t now_ns) {
+  void update_timer(A64State& s, int cpu, uint64_t now_ns) {
     s.cntpct = ticks_from_ns(now_ns);
     bool phys = (s.cntp_ctl_el0 & 1u) && ((s.cntp_ctl_el0 & 2u) == 0) &&
                 (s.cntp_cval_el0 <= s.cntpct);
     bool virt = (s.cntv_ctl_el0 & 1u) && ((s.cntv_ctl_el0 & 2u) == 0) &&
                 (s.cntv_cval_el0 <= s.cntpct);
-    gic.set_level(16 + GPUVM_TIMER_NS_PPI, phys);
-    gic.set_level(16 + GPUVM_TIMER_VIRT_PPI, virt);
+    gic.set_ppi_level(cpu, 16 + GPUVM_TIMER_NS_PPI, phys);
+    gic.set_ppi_level(cpu, 16 + GPUVM_TIMER_VIRT_PPI, virt);
   }
 
-  void sync_irq(A64State& s) { s.irq_line = gic.has_pending() ? 1u : 0u; }
+  void sync_irq(A64State& s, int cpu) { s.irq_line = gic.has_pending(cpu) ? 1u : 0u; }
 
   // ----- MMIO bus -----
-  bool mmio_read(uint64_t pa, unsigned size, uint64_t& val) {
+  bool mmio_read(int cpu, uint64_t pa, unsigned size, uint64_t& val) {
     val = 0;
     if (pa >= GPUVM_GICD_BASE && pa < GPUVM_GICD_BASE + 0x10000) {
       val = gic.read_dist(pa - GPUVM_GICD_BASE, size);
       return true;
     }
     if (pa >= GPUVM_GICC_BASE && pa < GPUVM_GICC_BASE + 0x10000) {
-      val = gic.read_cpu(pa - GPUVM_GICC_BASE, size);
+      val = gic.read_cpu(cpu, pa - GPUVM_GICC_BASE, size);
       return true;
     }
     if (pa >= GPUVM_GICH_BASE && pa < GPUVM_GICV_BASE + 0x20000) return true;
@@ -568,13 +607,13 @@ struct Machine {
     return false;
   }
 
-  bool mmio_write(uint64_t pa, unsigned size, uint64_t val) {
+  bool mmio_write(int cpu, uint64_t pa, unsigned size, uint64_t val) {
     if (pa >= GPUVM_GICD_BASE && pa < GPUVM_GICD_BASE + 0x10000) {
       gic.write_dist(pa - GPUVM_GICD_BASE, size, (uint32_t)val);
       return true;
     }
     if (pa >= GPUVM_GICC_BASE && pa < GPUVM_GICC_BASE + 0x10000) {
-      gic.write_cpu(pa - GPUVM_GICC_BASE, size, (uint32_t)val);
+      gic.write_cpu(cpu, pa - GPUVM_GICC_BASE, size, (uint32_t)val);
       return true;
     }
     if (pa >= GPUVM_GICH_BASE && pa < GPUVM_GICV_BASE + 0x20000) return true;
@@ -666,7 +705,7 @@ struct Machine {
     v.queue_sel = 0;
     v.interrupt_status = 0;
     for (int i = 0; i < 2; ++i) v.q[i] = Virtqueue();
-    gic.set_level(v.irq, false);
+    gic.set_spi_level(v.irq, false);
   }
 
   void virtio_write(uint32_t slot, uint64_t off, unsigned size, uint32_t val) {
@@ -695,7 +734,7 @@ struct Machine {
         return;
       case 0x064:
         v.interrupt_status &= ~val;
-        if (v.interrupt_status == 0) gic.set_level(v.irq, false);
+        if (v.interrupt_status == 0) gic.set_spi_level(v.irq, false);
         return;
       case 0x070:
         if (val == 0) {
@@ -726,7 +765,7 @@ struct Machine {
     q.used_idx = (uint16_t)(q.used_idx + 1);
     ram_wr16(q.used + 2, q.used_idx);
     v.interrupt_status |= 1u;
-    gic.set_level(v.irq, true);
+    gic.set_spi_level(v.irq, true);
   }
 
   // Walk a descriptor chain, collecting up to max entries.
