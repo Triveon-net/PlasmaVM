@@ -29,6 +29,17 @@
 #define GPUVM_NOINLINE inline
 #endif
 
+// Cross-vCPU memory ordering. Guest vCPUs run as independent CUDA threads that
+// share guest RAM; guest DMB/DSB and acquire/release semantics must fence
+// those accesses or SMP spinlocks can deadlock on stale/reordered loads.
+#if defined(__CUDA_ARCH__)
+#define GPUVM_SYS_FENCE() __threadfence_system()
+#else
+#define GPUVM_SYS_FENCE() do {} while (0)
+#endif
+
+#define GPUVM_COMPILER_BARRIER() asm volatile("" ::: "memory")
+
 // Cycle profiler (opt-in with -DGPUVM_PROFILE). clock64 counts per-SM cycles;
 // with a single active warp it is a faithful wall-clock proxy for that warp.
 #if defined(GPUVM_PROFILE) && defined(__CUDA_ARCH__)
@@ -520,6 +531,86 @@ GPUVM_HD bool pa_read(const A64State& s, uint64_t pa, unsigned size, uint64_t& o
   }
   out = v;
   return true;
+}
+
+GPUVM_HD bool pa_write(A64State& s, uint64_t pa, unsigned size, uint64_t v);
+
+// Atomic compare-and-swap helpers for emulated exclusive accesses. On the GPU
+// these compile to real device atomics, which are atomic with respect to
+// ordinary loads/stores from other vCPUs sharing the same guest RAM.
+GPUVM_HD uint32_t gpuvm_atomic_cas32(void* p, uint32_t expected, uint32_t desired) {
+#if defined(__CUDA_ARCH__)
+  return atomicCAS(reinterpret_cast<unsigned int*>(p), expected, desired);
+#else
+  uint32_t cur = 0;
+  __builtin_memcpy(&cur, p, 4);
+  if (cur == expected) {
+    uint32_t d = desired;
+    __builtin_memcpy(p, &d, 4);
+  }
+  return cur;
+#endif
+}
+
+GPUVM_HD uint64_t gpuvm_atomic_cas64(void* p, uint64_t expected, uint64_t desired) {
+#if defined(__CUDA_ARCH__)
+  return (uint64_t)atomicCAS(reinterpret_cast<unsigned long long*>(p),
+                             (unsigned long long)expected, (unsigned long long)desired);
+#else
+  uint64_t cur = 0;
+  __builtin_memcpy(&cur, p, 8);
+  if (cur == expected) {
+    uint64_t d = desired;
+    __builtin_memcpy(p, &d, 8);
+  }
+  return cur;
+#endif
+}
+
+// Compare-and-swap `size` bytes at guest physical address `pa` atomically.
+// Returns true on success (expected matched and new value was stored).
+GPUVM_HD bool gpuvm_ram_cas(A64State& s, uint64_t pa, unsigned size, uint64_t expected,
+                            uint64_t newv) {
+  if (!pa_in_ram(s, pa, size)) return false;
+  uint64_t off = pa - s.ram_base;
+  uint64_t mask = (size == 8) ? ~0ULL : ones(size * 8u);
+  expected &= mask;
+  newv &= mask;
+  uint8_t* base = s.ram;
+  bool ok = false;
+  if (size == 8 && (off & 7ULL) == 0) {
+    ok = (gpuvm_atomic_cas64(base + off, expected, newv) == expected);
+  } else if (size == 4 && (off & 3ULL) == 0) {
+    ok = (gpuvm_atomic_cas32(base + off, (uint32_t)expected, (uint32_t)newv) ==
+          (uint32_t)expected);
+  } else if (size < 4 && ((off & 3ULL) + size) <= 4ULL) {
+    // Sub-word access inside one aligned 32-bit word: CAS the containing word.
+    uint64_t woff = off & ~3ULL;
+    unsigned shift = (unsigned)((off & 3ULL) * 8ULL);
+    uint32_t fmask = (size == 4) ? 0xFFFFFFFFu : (uint32_t)(((1ULL << (size * 8u)) - 1ULL) << shift);
+    void* wp = base + woff;
+    for (;;) {
+      uint32_t cur = gpuvm_atomic_cas32(wp, 0u, 0u); // atomic read (no change)
+      if (((cur & fmask) >> shift) != (uint32_t)expected) { ok = false; break; }
+      uint32_t desired = (cur & ~fmask) | ((uint32_t)newv << shift);
+      uint32_t got = gpuvm_atomic_cas32(wp, cur, desired);
+      if (got == cur) { ok = true; break; }
+    }
+  } else {
+    // Rare misaligned/cross-word case: fall back to plain read-compare-write.
+    uint64_t cur = 0;
+    if (!pa_read(s, pa, size, cur)) return false;
+    if ((cur & mask) == expected) {
+      ok = pa_write(s, pa, size, newv);
+      return ok;
+    }
+    return false;
+  }
+  if (ok) {
+    if (s.dirty_map) s.dirty_map[(uint32_t)(off >> 12)] = 1;
+    if (s.ifetch_valid && ((pa ^ s.ifetch_pa_page) >> 12) == 0) s.ifetch_valid = 0;
+  }
+  return ok;
 }
 
 GPUVM_HD bool pa_write(A64State& s, uint64_t pa, unsigned size, uint64_t v) {
@@ -1017,6 +1108,52 @@ GPUVM_NOINLINE bool mem_write1(A64State& s, uint64_t va, unsigned size, uint64_t
     return false;
   }
   return pa_write(s, va, size, v);
+}
+
+GPUVM_HD bool mem_write(A64State& s, uint64_t va, unsigned size, uint64_t v);
+
+// Atomically compare `expected` with the guest memory at `va` and, if equal,
+// store `newv`. Sets `ok` to the compare/exchange result. Returns false only if
+// an exception/trap was raised (caller must handle it like a memory fault).
+GPUVM_HD bool mem_excl_cas(A64State& s, uint64_t va, unsigned size, uint64_t expected,
+                           uint64_t newv, bool& ok) {
+  ok = false;
+  uint64_t mask = (size == 8) ? ~0ULL : ones(size * 8u);
+  expected &= mask;
+  newv &= mask;
+  if (s.sys_mode) {
+    if (size > 1u && ((unsigned)(va & 0xFFFULL) + size) > 0x1000u) {
+      uint64_t cur = 0;
+      if (!mem_read(s, va, size, cur)) return false;
+      if ((cur & mask) == expected) {
+        if (!mem_write(s, va, size, newv)) return false;
+        ok = true;
+      }
+      return true;
+    }
+    uint64_t pa = va;
+    if (s.sctlr_el1 & 1ULL) {
+      uint32_t dfsc = 0;
+      if (!a64_translate(s, va, true, false, pa, dfsc)) {
+        a64_data_abort(s, va, size, true, dfsc);
+        s.trap = TRAP_EXC_HANDLED;
+        return false;
+      }
+    }
+    if (!pa_in_ram(s, pa, size)) {
+      uint64_t cur = 0;
+      if (!mem_read(s, va, size, cur)) return false;
+      if ((cur & mask) == expected) {
+        if (!mem_write(s, va, size, newv)) return false;
+        ok = true;
+      }
+      return true;
+    }
+    ok = gpuvm_ram_cas(s, pa, size, expected, newv);
+    return true;
+  }
+  ok = gpuvm_ram_cas(s, va, size, expected, newv);
+  return true;
 }
 
 GPUVM_HD bool mem_write(A64State& s, uint64_t va, unsigned size, uint64_t v) {
@@ -3178,6 +3315,7 @@ inline void a64_hist_count(uint32_t inst, uint32_t el) {
 // returns false and leaves s.pc pointing at the trapping instruction.
 GPUVM_HD bool a64_step(A64State& s) {
   if (s.trap != TRAP_NONE) return false;
+  GPUVM_COMPILER_BARRIER();
 
   uint32_t inst = 0;
   if (s.sys_mode) {
@@ -3603,9 +3741,13 @@ GPUVM_HD bool a64_step(A64State& s) {
     s.trap = TRAP_WFI;
     return false;
   }
-  // Hints (NOP/YIELD/WFE/WFI/SEV) and barriers (DMB/DSB/ISB): no-ops.
+  // Hints (NOP/YIELD/WFE/WFI/SEV) and barriers (DMB/DSB/ISB). Barriers must
+  // order shared guest-memory accesses across emulated vCPUs.
   if ((inst & 0xFFFFF01Fu) == 0xD503201Fu) return true;
-  if ((inst & 0xFFFFF000u) == 0xD5033000u) return true;
+  if ((inst & 0xFFFFF000u) == 0xD5033000u) {
+    GPUVM_SYS_FENCE();
+    return true;
+  }
   // SYS (cache/TLB maintenance): cache maintenance is a no-op; TLBI flushes
   // the software TLB.
   if ((inst & 0xFFF80000u) == 0xD5080000u) {
@@ -3936,6 +4078,7 @@ GPUVM_HD bool a64_step(A64State& s) {
         }
         write_gpr(s, rt, v1 & mask, false, size == 3);
         write_gpr(s, rt2, v2 & mask, false, size == 3);
+        if (!o2 || ((inst >> 15) & 1u)) GPUVM_SYS_FENCE();
         s.excl_valid = 1;
         s.excl_addr = base;
         s.excl_size = total;
@@ -3944,19 +4087,24 @@ GPUVM_HD bool a64_step(A64State& s) {
       } else {
         uint64_t v1 = read_gpr(s, rt, false, size == 3) & mask;
         uint64_t v2 = read_gpr(s, rt2, false, size == 3) & mask;
+        if (o2 || ((inst >> 15) & 1u)) GPUVM_SYS_FENCE();
         bool ok = (s.excl_valid != 0) && (s.excl_addr == base) && (s.excl_size == total);
         if (ok) {
-          uint64_t c1 = 0, c2 = 0;
-          if (!mem_read(s, base, nbytes, c1) ||
-              !mem_read(s, base + nbytes, nbytes, c2)) {
-            GV_FAULT(base);
-          }
-          ok = ((c1 & mask) == s.excl_val) && ((c2 & mask) == s.excl_val2);
-        }
-        if (ok) {
-          if (!mem_write(s, base, nbytes, v1) ||
-              !mem_write(s, base + nbytes, nbytes, v2)) {
-            GV_FAULT(base);
+          bool cas_ok = false;
+          if (!mem_excl_cas(s, base, nbytes, s.excl_val, v1, cas_ok)) GV_FAULT(base);
+          if (cas_ok) {
+            bool cas_ok2 = false;
+            if (!mem_excl_cas(s, base + nbytes, nbytes, s.excl_val2, v2, cas_ok2))
+              GV_FAULT(base);
+            if (!cas_ok2) {
+              // Best-effort rollback of the first word keeps the pair atomic
+              // enough for the rare 128-bit exclusive sequences.
+              bool rb = false;
+              mem_excl_cas(s, base, nbytes, v1, s.excl_val, rb);
+              ok = false;
+            }
+          } else {
+            ok = false;
           }
         }
         s.excl_valid = 0;
@@ -3971,6 +4119,7 @@ GPUVM_HD bool a64_step(A64State& s) {
       if (!mem_read(s, addr, nbytes, raw)) GV_FAULT(addr);
       uint64_t res = (size == 3) ? raw : (raw & ones(nbytes * 8));
       write_gpr(s, rt, res, false, size == 3);
+      if (o2 || ((inst >> 15) & 1u)) GPUVM_SYS_FENCE();
       if (!o2) {
         s.excl_valid = 1;
         s.excl_addr = addr;
@@ -3982,16 +4131,14 @@ GPUVM_HD bool a64_step(A64State& s) {
       if (!o2) {
         bool ok = (s.excl_valid != 0) && (s.excl_addr == addr) && (s.excl_size == nbytes);
         if (ok) {
-          uint64_t cur = 0;
-          if (!mem_read(s, addr, nbytes, cur)) GV_FAULT(addr);
-          ok = ((cur & ones(nbytes * 8)) == s.excl_val);
-        }
-        if (ok) {
-          if (!mem_write(s, addr, nbytes, v)) GV_FAULT(addr);
+          bool cas_ok = false;
+          if (!mem_excl_cas(s, addr, nbytes, s.excl_val, v, cas_ok)) GV_FAULT(addr);
+          ok = cas_ok;
         }
         s.excl_valid = 0;
         write_gpr(s, rs, ok ? 0ULL : 1ULL, false, false);
       } else {
+        GPUVM_SYS_FENCE();
         if (!mem_write(s, addr, nbytes, v)) GV_FAULT(addr);
       }
     }
