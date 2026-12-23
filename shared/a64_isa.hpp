@@ -1435,7 +1435,7 @@ GPUVM_HD bool decode_logical_imm(uint32_t N, uint32_t immr, uint32_t imms, bool 
 
 // Encodes (op0, op1, CRn, CRm, op2) for compact MRS/MSR comparisons.
 GPUVM_HD uint32_t sysreg_key(uint32_t op0, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2) {
-  return (op0 << 13) | (op1 << 10) | (crn << 6) | (crm << 3) | op2;
+  return (op0 << 15) | (op1 << 12) | (crn << 8) | (crm << 4) | op2;
 }
 
 GPUVM_NOINLINE bool a64_step_simd_fp(A64State& s, uint32_t inst, uint64_t cur_pc) {

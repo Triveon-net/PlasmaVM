@@ -28,4 +28,7 @@ gpu/gpuvm-gpu
 hv/hv
 hv/*.o
 
+# Built guest kernel image (rebuild with scripts/build_kernel.sh)
+guest/Image
+
 gpu/gpuvm-sys
