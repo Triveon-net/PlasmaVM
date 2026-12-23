@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <cmath>
 
-#if defined(__CUDACC__)
+#if defined(__CUDA_ARCH__)
 #define GPUVM_HD __host__ __device__ inline
 #else
 #define GPUVM_HD inline
@@ -167,9 +167,14 @@ struct A64State {
   // state at slice boundaries.
   uint32_t local_vgic;
   uint32_t vgic_pending;
-  uint32_t vgic_ack;
-  uint32_t vgic_eoi;
-  uint32_t vgic_dir;
+  // Ordered queue of GIC CPU-interface side effects (ack/EOI/DIR) executed
+  // device-side during a slice. A single slot per event type loses events when
+  // several interrupts are handled before the host syncs (e.g. a spurious EOI
+  // overwriting the real one keeps the IRQ active in the host GIC forever).
+  static constexpr uint32_t VGIC_EVQ_SIZE = 32;
+  uint32_t vgic_evq[VGIC_EVQ_SIZE];
+  uint32_t vgic_evq_head;
+  uint32_t vgic_evq_tail;
   uint32_t vgic_pmr;
   uint32_t vgic_bpr1;
   uint32_t vgic_bpr0;
@@ -310,9 +315,9 @@ GPUVM_HD void a64_init(A64State& s) {
   s.vgic_pc = 0;
   s.local_vgic = 0;
   s.vgic_pending = 1023u;
-  s.vgic_ack = 0xFFFFFFFFu;
-  s.vgic_eoi = 0xFFFFFFFFu;
-  s.vgic_dir = 0xFFFFFFFFu;
+  for (unsigned i = 0; i < A64State::VGIC_EVQ_SIZE; ++i) s.vgic_evq[i] = 0;
+  s.vgic_evq_head = 0;
+  s.vgic_evq_tail = 0;
   s.vgic_pmr = 0xFFu;
   s.vgic_bpr1 = 0u;
   s.vgic_bpr0 = 0u;
@@ -3846,17 +3851,41 @@ GPUVM_HD bool a64_step(A64State& s) {
             if (L) {
               uint32_t q = s.vgic_pending;
               if (q != 1023u) {
-                s.vgic_ack = q;
+                if (((s.vgic_evq_tail - s.vgic_evq_head) & (A64State::VGIC_EVQ_SIZE - 1u)) ==
+                    (A64State::VGIC_EVQ_SIZE - 1u)) {
+                  s.vgic_evq_head++; // full: drop oldest event
+                }
+                s.vgic_evq[s.vgic_evq_tail & (A64State::VGIC_EVQ_SIZE - 1u)] =
+                    (1u << 24) | q;
+                s.vgic_evq_tail++;
                 s.vgic_pending = 1023u;
               }
               out = q;
             }
             break;
           case VGIC_EOIR1: case VGIC_EOIR0:
-            if (!L) s.vgic_eoi = (uint32_t)(val & 0xFFFFFFu);
+            if (!L) {
+              uint32_t q = (uint32_t)(val & 0xFFFFFFu);
+              if (((s.vgic_evq_tail - s.vgic_evq_head) & (A64State::VGIC_EVQ_SIZE - 1u)) ==
+                  (A64State::VGIC_EVQ_SIZE - 1u)) {
+                s.vgic_evq_head++;
+              }
+              s.vgic_evq[s.vgic_evq_tail & (A64State::VGIC_EVQ_SIZE - 1u)] =
+                  (2u << 24) | q;
+              s.vgic_evq_tail++;
+            }
             break;
           case VGIC_DIR:
-            if (!L) s.vgic_dir = (uint32_t)(val & 0xFFFFFFu);
+            if (!L) {
+              uint32_t q = (uint32_t)(val & 0xFFFFFFu);
+              if (((s.vgic_evq_tail - s.vgic_evq_head) & (A64State::VGIC_EVQ_SIZE - 1u)) ==
+                  (A64State::VGIC_EVQ_SIZE - 1u)) {
+                s.vgic_evq_head++;
+              }
+              s.vgic_evq[s.vgic_evq_tail & (A64State::VGIC_EVQ_SIZE - 1u)] =
+                  (3u << 24) | q;
+              s.vgic_evq_tail++;
+            }
             break;
           case VGIC_HPPIR1: case VGIC_HPPIR0:
             if (L) out = s.vgic_pending;

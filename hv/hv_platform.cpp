@@ -279,19 +279,22 @@ void HvVm::sync_vgic(int cpu) {
   c.igrpen0 = s.vgic_igrpen0 & 1u;
   c.igrpen1 = s.vgic_igrpen1 & 1u;
   c.ctl = (c.igrpen1 ? 3u : 0u) | (c.igrpen0 ? 1u : 0u);
-  const uint32_t NONE = 0xFFFFFFFFu;
-  if (s.vgic_ack != NONE) {
-    g.ack_irq((unsigned)cpu, s.vgic_ack);
-    s.vgic_ack = NONE;
+  while (s.vgic_evq_head != s.vgic_evq_tail) {
+    uint32_t ev = s.vgic_evq[s.vgic_evq_head & (A64State::VGIC_EVQ_SIZE - 1u)];
+    s.vgic_evq_head++;
+    uint32_t type = ev >> 24;
+    uint32_t val = ev & 0xFFFFFFu;
+    if (type == 1u) {
+      g.ack_irq((unsigned)cpu, val);
+    } else if (type == 2u) {
+      // With EOImode=1, EOIR only drops priority; DIR deactivates.
+      if ((c.icc_ctlr & 2u) == 0) g.eoi((unsigned)cpu, val);
+    } else if (type == 3u) {
+      g.deactivate((unsigned)cpu, val);
+    }
   }
-  if (s.vgic_eoi != NONE) {
-    if ((c.icc_ctlr & 2u) == 0) g.eoi((unsigned)cpu, s.vgic_eoi);
-    s.vgic_eoi = NONE;
-  }
-  if (s.vgic_dir != NONE) {
-    g.deactivate((unsigned)cpu, s.vgic_dir);
-    s.vgic_dir = NONE;
-  }
+  s.vgic_evq_head = 0;
+  s.vgic_evq_tail = 0;
 }
 
 void HvVm::tick_events(int cpu, uint64_t step_phase) {

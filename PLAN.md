@@ -663,3 +663,31 @@ non-S ADD/SUB übersprungen, Raw-Page-TLB-Cache; Single-vCPU-Boot ~1.7 MIPS (ALU
 mehrere vCPUs skalieren parallel auf der GPU (32 vCPUs ~8.3 MIPS, 64 vCPUs ~14.8 MIPS aggregiert).
 - 1 vCPU = 1 CUDA-Thread bleibt die Abbildung; `--vcpus N` aus dem Panel/Node-Agent resultiert in
 N vCPUs im DTB und N gestarteten GICv3-Redistributoren. Maximalwert ist 4096.
+
+## Stand: Fast-Path-LDP/STP-Fix + verlustfreie Local-VGIC-Eventqueue (GPU-Boot durch)
+
+- **LDP/STP-Berechtigungsbug im Fast-Path behoben:** Der Fast-Path reichte das `L`-Bit
+  (1 = Load) direkt als `write`-Flag an die MMU-Permission-Prüfung weiter. Dadurch wurden
+  Stores als Reads geprüft (Schreibzugriffe auf EL0-Read-Only-/COW-Seiten liefen ohne Fault
+  durch) und Loads als Writes (unnötige Slow-Path-Fallbacks). Das hat bei PIE/COW-Prozessen
+  (Dynamic Linker, systemd) sporadische Speicherkorruption und Segfaults verursacht.
+  Fix: `write = !L`. Reproduktion war mit `HV_FAST=1` + `HV_LOCAL_VGIC=1` auf dem CPU-Referenz-
+  runner möglich (Der Checker `HV_LOCAL_VGIC` war nicht die Ursache; der Fehler lag im
+  gemeinsamen Fast-Path von CPU- und GPU-Backend). Nach dem Fix bootet der CPU-Fast-Path
+  `systemd --version` und `strtest` stabil.
+- **Local-VGIC-Ereignisse verlustfrei:** ACK/EOI/DIR wurden pro vCPU nur in einzelnen Slots
+  gespeichert und gingen verloren, wenn mehrere Side-Effects zwischen zwei Host-Syncs lagen
+  (z. B. spurious EOI überschreibt das echte EOI). Ein verlorenes EOI ließ die IRQ im Host-GIC
+  dauerhaft `active`, wodurch z. B. der virtio-blk-IRQ (SPI 48) bei Level-high nie wieder
+  zugestellt wurde und der Guest-Boot bei `LDTEST`/Disk-I/O hängen blieb. Jetzt werden
+  ACK/EOI/DIR in einer geordneten 32-Einträge-Eventqueue (`A64State::vgic_evq`) gesammelt und
+  vom Host am Slice-Ende in Reihenfolge an `Gic::ack_irq/eoi/deactivate` angewandt.
+- **GPU-Boot verifiziert:** `gpuvm-sys` (1 vCPU, fast path) bootet mit `initrd_dyn` durch
+  `/init` → `mount /dev/vda` → `ld-linux systemd --version` (`systemd 249`, kein Segfault) →
+  `strtest` → `DONE` → `reboot: Power down`. GPU bleibt dabei durchgehend bei ~97% Busy
+  (Kernel-Auslastung), ~1,2–1,7 MIPS Single-vCPU.
+- **`hv --vcpus`-Limit von 256 auf 4096 angehoben** (passend zu `CONFIG_NR_CPUS=4096`,
+  DTB/GICv3-Redistributoren und GPU-Runner). Debug-Hooks `HV_SLICE`, `GPUVM_CPUDBG`,
+  `GPUVM_IRQDBG` sind env-guarded dokumentiert/enthalten.
+- **Tests:** `scripts/run_isa_tests.sh`: 13/13 passed (inkl. Bench: GPU ~2,5 MIPS VRAM,
+  ~1,7 MIPS zero-copy im reinen ALU-Bench).

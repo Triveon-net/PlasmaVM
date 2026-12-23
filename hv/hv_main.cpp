@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "hv_platform.hpp"
+#include "gpu_fast.hpp"
 #include <poll.h>
 
 using namespace gpuvm;
@@ -47,8 +48,8 @@ int main(int argc, char** argv) {
     } else if (a == "--vcpus") {
       std::string v;
       uint64_t vc = 0;
-      if (!next(v) || !hv_parse_u64(v.c_str(), vc) || vc < 1 || vc > 256) {
-        fprintf(stderr, "bad --vcpus\n"); return 2;
+      if (!next(v) || !hv_parse_u64(v.c_str(), vc) || vc < 1 || vc > 4096) {
+        fprintf(stderr, "bad --vcpus (1..4096)\n"); return 2;
       }
       opt.vcpus = (int)vc;
     } else if (a == "--max-steps") {
@@ -105,7 +106,15 @@ int main(int argc, char** argv) {
   bool stdinOpen = true;
 
   int curCpu = 0;
-  const uint64_t kSlice = 512; // guest instructions per vCPU before switching
+  uint64_t kSlice = 512; // guest instructions per vCPU before switching
+  if (const char* e = getenv("HV_SLICE")) {
+    uint64_t v = 0;
+    if (hv_parse_u64(e, v) && v > 0) kSlice = v;
+  }
+  bool useFast = getenv("HV_FAST") && getenv("HV_FAST")[0] == '1';
+  if (getenv("HV_LOCAL_VGIC") && getenv("HV_LOCAL_VGIC")[0] == '1') {
+    for (int i = 0; i < opt.vcpus; ++i) vm.vcpu(i).local_vgic = 1u;
+  }
   while (!stop && !m.power_off && !m.reset_requested && steps < opt.maxSteps) {
     int cpu = -1;
     for (int k = 0; k < opt.vcpus; ++k) {
@@ -159,14 +168,24 @@ int main(int argc, char** argv) {
       }
     }
 
+    gpuvm::FastState<true> fS{};
+    bool fastLoaded = false;
     for (uint64_t sl = 0; sl < kSlice && steps < opt.maxSteps; ++sl) {
       uint64_t excBefore = s.exc_count;
       if (trace && steps < 200) {
+        if (useFast && s.sys_mode && fastLoaded) gpuvm::fast_sync_to<true>(s, fS);
         fprintf(stderr, "[hv %llu cpu=%d] pc=0x%llx el=%u sp=0x%llx trap=%u\n",
                 (unsigned long long)steps, cpu, (unsigned long long)s.pc, s.el,
                 (unsigned long long)read_sp(s), s.trap);
+        if (useFast && s.sys_mode) { gpuvm::fast_load<true>(s, fS); fastLoaded = true; }
       }
-      bool cont = a64_step(s);
+      bool cont;
+      if (useFast && s.sys_mode) {
+        if (!fastLoaded) { gpuvm::fast_load<true>(s, fS); fastLoaded = true; }
+        cont = gpuvm::fast_step<true>(s, fS);
+      } else {
+        cont = a64_step(s);
+      }
       ++steps;
       if (s.undef_count != lastUndefCount) {
         lastUndefCount = s.undef_count;
@@ -198,10 +217,17 @@ int main(int argc, char** argv) {
                 (unsigned long long)s.exc_last_vec, (unsigned long long)s.pc);
       }
       if (cont) continue;
+      if (useFast && s.sys_mode && fastLoaded) {
+        gpuvm::fast_sync_to<true>(s, fS);
+        fastLoaded = false;
+      }
+      vm.sync_vgic(cpu);
       if (s.trap == TRAP_NONE) continue; // exception delivered internally
       if (!vm.handle_trap(cpu)) { stop = true; }
       break;
     }
+    if (useFast && s.sys_mode && fastLoaded) gpuvm::fast_sync_to<true>(s, fS);
+    vm.sync_vgic(cpu);
   }
 
   uint64_t elapsed = hv_now_ns() - t0;

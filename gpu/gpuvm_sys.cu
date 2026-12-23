@@ -35,7 +35,8 @@ __global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states
                                                          uint64_t* steps_done,
                                                          uint64_t* trace_pc,
                                                          volatile unsigned* trap_flag,
-                                                         unsigned trap_seq) {
+                                                         unsigned trap_seq,
+                                                         int nofast) {
   __shared__ gpuvm::A64State sh;
   int idx = blockIdx.x;
   if (idx >= nvcpus || threadIdx.x != 0) return;
@@ -53,7 +54,7 @@ __global__ void __launch_bounds__(32, 1) vcpu_sys_kernel(gpuvm::A64State* states
     steps_done[idx] = 1;
     return;
   }
-  if (!sh.sys_mode) {
+  if (!sh.sys_mode || nofast) {
     while (steps < slice) {
       bool cont = gpuvm::gpu_a64_step_slow(sh);
       ++steps;
@@ -112,6 +113,8 @@ int main(int argc, char** argv) {
   // guests. Enable with GPUVM_VRAM_CACHE=1.
   const char* vramEnv = getenv("GPUVM_VRAM_CACHE");
   bool useVramCache = (vramEnv && vramEnv[0] == '1');
+  const char* nofastEnv = getenv("GPUVM_NOFAST");
+  const int nofast = (nofastEnv && nofastEnv[0] == '1') ? 1 : 0;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -326,7 +329,7 @@ int main(int argc, char** argv) {
       }
       CUDA_CHECK(cudaEventRecord(evStart));
       vcpu_sys_kernel<<<runCount, 32>>>(deviceStates, runCount, budget, deviceSteps, deviceTrace,
-                                        deviceTrapFlag, trapSeq);
+                                        deviceTrapFlag, trapSeq, nofast);
       CUDA_CHECK(cudaGetLastError());
       CUDA_CHECK(cudaEventRecord(evStop));
       CUDA_CHECK(cudaStreamSynchronize(0));
@@ -399,10 +402,26 @@ int main(int argc, char** argv) {
         fprintf(stderr, "gpuvm-sys: vcpus:");
         for (int i = 0; i < nvcpus; ++i) {
           const gpuvm::A64State& st = vm.vcpu(i);
-          fprintf(stderr, " [%d r=%u w=%u irq=%u t=%u pc=0x%llx]", i, st.running,
-                  st.wfi_wait, st.irq_line, st.trap, (unsigned long long)st.pc);
+          fprintf(stderr, " [%d r=%u w=%u irq=%u t=%u pc=0x%llx evq=%u/%u]",
+                  i, st.running, st.wfi_wait, st.irq_line, st.trap,
+                  (unsigned long long)st.pc, st.vgic_evq_head, st.vgic_evq_tail);
         }
         fprintf(stderr, "\n");
+      }
+      if (getenv("GPUVM_IRQDBG")) {
+        const gpuvm::Gic& g = vm.m.gic;
+        int hp = g.highest_pending(0);
+        fprintf(stderr,
+                "gpuvm-sys: irqdbg hpend=%d ctl=%u pmr=%u gctl=%u spi_p48=%u spi_l48=%u "
+                "pend48=%u act48=%u en48=%u grp48=%u prio48=%u rt48=%u dist=%u\n",
+                hp, g.cpus[0].ctl, g.cpus[0].pmr, g.ctl,
+                (g.spi_pending[48 >> 5] >> (48 & 31)) & 1u,
+                (g.spi_level[48 >> 5] >> (48 & 31)) & 1u,
+                (g.cpus[0].pending[1] >> (30 - 16)) & 1u,
+                (g.cpus[0].active[48 >> 5] >> (48 & 31)) & 1u,
+                (g.enabled[48 >> 5] >> (48 & 31)) & 1u,
+                (g.group[48 >> 5] >> (48 & 31)) & 1u,
+                g.priority[48], g.route.empty() ? 0u : g.route[48], g.dist_ctlr);
       }
       lastTelemetry = nowWall;
       lastTelemetrySteps = totalSteps;

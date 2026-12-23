@@ -17,6 +17,17 @@
 
 #include <cstdint>
 
+#if !defined(__CUDACC__)
+// Host-side shim so the GPU fast interpreter can also be differential-tested
+// on the CPU reference runner (hv --fast).
+#define __device__
+#define __forceinline__ inline
+#define __noinline__
+struct uint4 {
+  uint32_t x, y, z, w;
+};
+#endif
+
 #include "a64_isa.hpp"
 
 namespace gpuvm {
@@ -816,7 +827,8 @@ static __device__ __forceinline__ int fast_exec(A64State& sh, FastState<SYS>& f,
       uint64_t addr = base + (uint64_t)offset;
       uint64_t access_addr = (mode == 1u) ? base : addr;
       uint64_t pa1 = 0;
-      if (!fast_resolve<SYS>(sh, f, access_addr, elemsize * 2u, L, pa1)) return 0;
+      // L=1 is a load (read-only access); L=0 a store.
+      if (!fast_resolve<SYS>(sh, f, access_addr, elemsize * 2u, !L, pa1)) return 0;
       uint64_t pa2 = pa1 + elemsize;
       if (L) {
         uint64_t v1 = 0, v2 = 0;
