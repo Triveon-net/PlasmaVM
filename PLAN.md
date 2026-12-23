@@ -641,3 +641,25 @@ Ein pixelbasiertes noVNC (Grafik-Framebuffer statt Textkonsole) würde einen sep
 Nächste Schritte: persistent CUDA-Kernel + Control-Block/Doorbell, Page-Cache/Decoded-Block-Cache,
 Restliche ISA-Abdeckung/RISU-Fuzzing, Hardware-nahe Beschleunigung der MMU/Traps und breitere
 Distro-/Lasttests auf der GPU.*
+
+## Stand: 4096-CPU-Kernel, GICv3 und massive SMP-Fähigkeit
+
+- Neuer Guest-Kernel `5.15.225-gpuvm` mit `CONFIG_NR_CPUS=4096`, `CONFIG_ARM_GIC_V3=y`, `HZ=100`,
+virtio-blk/net/rng built-in; Config + Build-Skript im Repo (`guest/kernel.config`,
+`scripts/build_kernel.sh`). Nachweis: `rcu: restricting CPUs from NR_CPUS=4096 to nr_cpu_ids=N`,
+`smp: Brought up 1 node, N CPUs` (getestet bis 64 vCPUs, alle online, inkl. Aff1-Redistributoren).
+- GICv3 vollständig emuliert (Distributor, Redistributor, ICC-Systemregister, SGI1R-Routing für
+MPIDR Aff0/Aff1/Aff2). `sysreg_key`-Kollision behoben, die `ICC_AP0R0_EL1` auf `TPIDR_EL1` gemappt
+hatte (zerstörte das per-CPU-Offset beim IRQ-Descriptor-Alloc).
+- Hot-ICC-Register (`PMR`, `CTLR`, `SRE`, `IGRPEN`, `IAR1`, `EOIR1`, `DIR`, `HPPIR1`, `AP*`) werden
+im vCPU direkt emuliert; Host synchronisiert Pending/Ack/EOI nur an Slice-Grenzen. Das entfernt
+tausende Host-Roundtrips/s bei vielen vCPUs (64 vCPUs: ~14.8 MIPS aggregiert beim SMP-Bringup).
+- MMU-Fix: Datenzugriffe über eine 4-KiB-Seitengrenze werden in zwei Translationen gespalten.
+Vorher las der zweite Teil physisch zusammenhängend statt virtuell korrekt; das hat EL0-Dynamic-Linker
+(z. B. `getmntent` an der Seitengrenze) korrumpiert. Damit bootet das Ubuntu-Rootfs wieder korrekt
+bis systemd (`Welcome to Ubuntu 22.04.5 LTS!`, `systemd 249`).
+- Fast-Path-Optimierungen: Instruction-Page-Translation ohne Slow-Step, Flag-Berechnung für
+non-S ADD/SUB übersprungen, Raw-Page-TLB-Cache; Single-vCPU-Boot ~1.7 MIPS (ALU-Bench ~3.4 MIPS),
+mehrere vCPUs skalieren parallel auf der GPU (32 vCPUs ~8.3 MIPS, 64 vCPUs ~14.8 MIPS aggregiert).
+- 1 vCPU = 1 CUDA-Thread bleibt die Abbildung; `--vcpus N` aus dem Panel/Node-Agent resultiert in
+N vCPUs im DTB und N gestarteten GICv3-Redistributoren. Maximalwert ist 4096.
