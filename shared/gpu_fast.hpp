@@ -33,6 +33,17 @@ static __device__ __noinline__ uint64_t gpu_a64_translate_slow(A64State& sh, uin
   return pa;
 }
 
+// Instruction-fetch page translation with execute permission checks, used by the
+// fast fetch path when the vCPU crosses into a new 4 KiB code page. Keeping the
+// translation here avoids a full slow-interpreter step (and its decode/fault
+// machinery) on every page crossing.
+static __device__ __noinline__ uint64_t gpu_a64_fetch_translate_slow(A64State& sh, uint64_t va) {
+  uint64_t pa = 0;
+  uint32_t dfsc = 0;
+  if (!a64_translate(sh, va, false, true, pa, dfsc)) return ~0ULL;
+  return pa;
+}
+
 template <bool SYS>
 struct FastState {
   uint64_t pc;
@@ -179,6 +190,9 @@ static __device__ __forceinline__ uint64_t fast_addc(FastState<SYS>& f, uint64_t
   uint64_t mask = is64 ? ~0ULL : 0xFFFFFFFFULL;
   uint64_t aa = a & mask;
   uint64_t bb = b & mask;
+  if (!setf) {
+    return (aa + bb + (uint64_t)(cin & 1u)) & mask;
+  }
   uint64_t s1 = aa + bb;
   bool c1 = s1 < aa;
   uint64_t s2 = s1 + (uint64_t)(cin & 1u);
@@ -189,8 +203,7 @@ static __device__ __forceinline__ uint64_t fast_addc(FastState<SYS>& f, uint64_t
   uint32_t sign = (uint32_t)((res >> sh) & 1ULL);
   uint32_t zero = (res == 0) ? 1u : 0u;
   uint32_t ovf = (uint32_t)((((aa ^ res) & (bb ^ res)) >> sh) & 1ULL);
-  uint32_t nz = (sign << 3) | (zero << 2) | ((carry ? 1u : 0u) << 1) | ovf;
-  f.nzcv = setf ? nz : f.nzcv;
+  f.nzcv = (sign << 3) | (zero << 2) | ((carry ? 1u : 0u) << 1) | ovf;
   return res;
 }
 
@@ -386,31 +399,33 @@ static __device__ __forceinline__ bool fast_resolve(A64State& sh, FastState<SYS>
   // Mirror a64_translate's TLB lookup: determine TTBR0/TTBR1 selection and
   // apply TBI0/TBI1 masking (Linux sets TBI1, so kernel VAs have a non-zero
   // top byte and must be masked before the TLB page lookup).
-  uint32_t t0sz = (uint32_t)(f.tcr & 0x3Fu);
-  uint32_t t1sz = (uint32_t)((f.tcr >> 16) & 0x3Fu);
-  bool upper;
-  if (t0sz >= 64u) upper = true;
-  else if (t0sz == 0u) upper = false;
-  else upper = (va >> (64u - t0sz)) != 0ULL;
-  bool mask_top = upper ? (((f.tcr >> 38) & 1u) != 0u) : (((f.tcr >> 37) & 1u) != 0u);
-  uint64_t tva = mask_top ? (va & 0x00FFFFFFFFFFFFFFULL) : va;
-  uint64_t va_page = tva & ~0xFFFULL;
-  unsigned idx = (unsigned)((tva >> 12) & (A64State::TLB_SIZE - 1u));
-  // Register single-entry TLB cache (hits for dense/sequential accesses).
+  // Register single-entry TLB cache keyed on the raw VA page (hit for dense or
+  // repeated accesses without re-decoding TCR/TBI on every access).
   uint32_t tf;
   uint64_t tpa;
   bool hit;
-  if (f.tc_valid && f.tc_va_page == va_page) {
+  uint64_t raw_page = va & ~0xFFFULL;
+  if (f.tc_valid && f.tc_va_page == raw_page) {
     tf = f.tc_flags;
     tpa = f.tc_pa_page;
     hit = true;
   } else {
+    uint32_t t0sz = (uint32_t)(f.tcr & 0x3Fu);
+    uint32_t t1sz = (uint32_t)((f.tcr >> 16) & 0x3Fu);
+    bool upper;
+    if (t0sz >= 64u) upper = true;
+    else if (t0sz == 0u) upper = false;
+    else upper = (va >> (64u - t0sz)) != 0ULL;
+    bool mask_top = upper ? (((f.tcr >> 38) & 1u) != 0u) : (((f.tcr >> 37) & 1u) != 0u);
+    uint64_t tva = mask_top ? (va & 0x00FFFFFFFFFFFFFFULL) : va;
+    uint64_t va_page = tva & ~0xFFFULL;
+    unsigned idx = (unsigned)((tva >> 12) & (A64State::TLB_SIZE - 1u));
     tf = sh.tlb_flags[idx];
     tpa = sh.tlb_pa[idx];
     hit = ((tf & 1u) != 0u) && (sh.tlb_va[idx] == va_page);
     if (hit) {
       f.tc_valid = 1u;
-      f.tc_va_page = va_page;
+      f.tc_va_page = raw_page;
       f.tc_pa_page = tpa;
       f.tc_flags = tf;
     }
@@ -474,6 +489,16 @@ static __device__ __forceinline__ bool fast_fetch(A64State& sh, FastState<SYS>& 
       bool mmu = (f.sctlr & 1ULL) != 0;
       uint64_t va_page = f.pc & ~0xFFFULL;
       page_ok = !mmu || (f.ifetch_valid && f.ifetch_va_page == va_page && f.ifetch_el == f.el);
+      if (!page_ok && mmu && f.pending == 0u) {
+        uint64_t tpa = gpu_a64_fetch_translate_slow(sh, f.pc);
+        if (tpa != ~0ULL) {
+          f.ifetch_va_page = va_page;
+          f.ifetch_pa_page = tpa & ~0xFFFULL;
+          f.ifetch_el = f.el;
+          f.ifetch_valid = 1u;
+          page_ok = true;
+        }
+      }
       pa = mmu ? (f.ifetch_pa_page | (f.pc & 0xFFFULL)) : f.pc;
     } else {
       pa = f.pc;
