@@ -65,6 +65,7 @@ struct FastState {
   uint32_t sp_sel;
   uint32_t daif;
   uint32_t irq_line;
+  uint32_t smp;
   uint32_t mmio_done;
   uint64_t sctlr;
   uint64_t tcr;
@@ -113,6 +114,7 @@ static __device__ __forceinline__ void fast_load(const A64State& sh, FastState<S
     f.ifetch_valid = sh.ifetch_valid;
     f.ifetch_el = sh.ifetch_el;
     f.irq_line = sh.irq_line;
+    f.smp = sh.smp_active;
     f.mmio_done = sh.mmio_done;
     if (sh.el != 0 && sh.sp_sel) {
       f.sp = sh.sp_el1;
@@ -124,6 +126,7 @@ static __device__ __forceinline__ void fast_load(const A64State& sh, FastState<S
   } else {
     f.sp = sh.sp;
     f.sp_slot = 0;
+    f.smp = 0;
   }
   f.ram = (uint64_t)(uintptr_t)sh.ram;
   f.ram_base = sh.ram_base;
@@ -324,25 +327,7 @@ static __device__ __forceinline__ void fast_pa_read(const FastState<SYS>& f, uin
                                                     unsigned size, uint64_t& out) {
   uint64_t off = pa - f.ram_base;
   const uint8_t* p = (const uint8_t*)(f.ram + off);
-  if (size == 8u && (off & 7ULL) == 0) {
-    uint64_t v;
-    __builtin_memcpy(&v, p, 8);
-    out = v;
-  } else if (size == 4u && (off & 3ULL) == 0) {
-    uint32_t v;
-    __builtin_memcpy(&v, p, 4);
-    out = v;
-  } else if (size == 2u && (off & 1ULL) == 0) {
-    uint16_t v;
-    __builtin_memcpy(&v, p, 2);
-    out = v;
-  } else if (size == 1u) {
-    out = (uint64_t)p[0];
-  } else {
-    uint64_t v = 0;
-    for (unsigned i = 0; i < size; ++i) v |= (uint64_t)p[i] << (8 * i);
-    out = v;
-  }
+  gpuvm_ram_read(p, size, off, SYS && (f.smp != 0u), out);
 }
 
 template <bool SYS>
@@ -366,19 +351,7 @@ static __device__ __forceinline__ void fast_pa_write(A64State& sh, FastState<SYS
   f.pf_ok = hit ? 0u : f.pf_ok;
   (void)sh;
   uint8_t* p = (uint8_t*)(f.ram + off);
-  if (size == 8u && (off & 7ULL) == 0) {
-    __builtin_memcpy(p, &v, 8);
-  } else if (size == 4u && (off & 3ULL) == 0) {
-    uint32_t x = (uint32_t)v;
-    __builtin_memcpy(p, &x, 4);
-  } else if (size == 2u && (off & 1ULL) == 0) {
-    uint16_t x = (uint16_t)v;
-    __builtin_memcpy(p, &x, 2);
-  } else if (size == 1u) {
-    p[0] = (uint8_t)v;
-  } else {
-    for (unsigned i = 0; i < size; ++i) p[i] = (uint8_t)((v >> (8 * i)) & 0xFF);
-  }
+  gpuvm_ram_write(p, size, off, SYS && (f.smp != 0u), v);
 }
 
 // Resolve a guest VA to a host/device PA. Returns true on success.
@@ -528,7 +501,14 @@ static __device__ __forceinline__ bool fast_fetch(A64State& sh, FastState<SYS>& 
       uint64_t line_pa = pa & ~(uint64_t)(A64State::ICACHE_LINE_BYTES - 1);
       if (!fast_pa_in_ram(f, line_pa, A64State::ICACHE_LINE_BYTES)) return false;
       const uint8_t* src = (const uint8_t*)(f.ram + (line_pa - f.ram_base));
-      if ((((uintptr_t)src) & 15u) == 0) {
+      if (SYS && f.smp != 0u) {
+        uint64_t lbase = line_pa - f.ram_base;
+        for (unsigned i = 0; i < 32u; ++i) {
+          uint64_t w = 0;
+          gpuvm_ram_read(src + i * 4u, 4u, lbase + i * 4u, true, w);
+          sh.fast_line[i] = (uint32_t)w;
+        }
+      } else if ((((uintptr_t)src) & 15u) == 0) {
         const uint4* s4 = reinterpret_cast<const uint4*>(src);
         uint4* d4 = reinterpret_cast<uint4*>(sh.fast_line);
         for (unsigned i = 0; i < A64State::ICACHE_LINE_BYTES / 16u; ++i) d4[i] = s4[i];

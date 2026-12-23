@@ -614,37 +614,110 @@ GPUVM_HD bool pa_in_ram(const A64State& s, uint64_t pa, unsigned size) {
   return off <= s.ram_size && s.ram_size - off >= size;
 }
 
-GPUVM_HD bool pa_read(const A64State& s, uint64_t pa, unsigned size, uint64_t& out) {
-  if (!pa_in_ram(s, pa, size)) return false;
-  uint64_t off = pa - s.ram_base;
-  const uint8_t* p = s.ram + off;
+// Guest RAM load/store helpers. On the GPU every vCPU is an independent CUDA
+// block on its own SM; plain global loads are cached in the per-SM L1, which
+// is not coherent across SMs. With several vCPUs active, guest RAM accesses
+// must bypass L1 (volatile -> ld/st.volatile.global, coherent at L2) or sibling
+// vCPUs read stale locks/page tables/stack data. Single-vCPU kernels keep the
+// cached fast path.
+GPUVM_HD void gpuvm_ram_read(const uint8_t* p, unsigned size, uint64_t off, bool vol,
+                             uint64_t& out) {
+#if defined(__CUDA_ARCH__)
+  if (vol) {
+    // L1-bypass loads cached at L2 (ld.global.cg): coherent across SMs, much
+    // faster than full volatile accesses over PCIe for zero-copy guest RAM.
+    if (size == 8 && (off & 7ULL) == 0) {
+      out = (uint64_t)__ldcg((const unsigned long long*)p);
+      return;
+    }
+    if (size == 4 && (off & 3ULL) == 0) {
+      out = (uint64_t)__ldcg((const unsigned int*)p);
+      return;
+    }
+    if (size == 2 && (off & 1ULL) == 0) {
+      out = (uint64_t)(unsigned short)__ldcg((const short*)p);
+      return;
+    }
+    if (size == 1) {
+      out = (uint64_t)(unsigned char)__ldcg((const char*)p);
+      return;
+    }
+    uint64_t v = 0;
+    for (unsigned i = 0; i < size; ++i)
+      v |= (uint64_t)(unsigned char)__ldcg((const char*)(p + i)) << (8 * i);
+    out = v;
+    return;
+  }
+#else
+  (void)vol;
+#endif
   if (size == 1) {
     out = p[0];
-    return true;
-  }
-  if (size == 2 && (off & 1ULL) == 0) {
+  } else if (size == 2 && (off & 1ULL) == 0) {
     uint16_t v;
     __builtin_memcpy(&v, p, 2);
     out = v;
-    return true;
-  }
-  if (size == 4 && (off & 3ULL) == 0) {
+  } else if (size == 4 && (off & 3ULL) == 0) {
     uint32_t v;
     __builtin_memcpy(&v, p, 4);
     out = v;
-    return true;
-  }
-  if (size == 8 && (off & 7ULL) == 0) {
+  } else if (size == 8 && (off & 7ULL) == 0) {
     uint64_t v;
     __builtin_memcpy(&v, p, 8);
     out = v;
-    return true;
+  } else {
+    uint64_t v = 0;
+    for (unsigned i = 0; i < size; ++i) v |= (uint64_t)p[i] << (8 * i);
+    out = v;
   }
-  uint64_t v = 0;
-  for (unsigned i = 0; i < size; ++i) {
-    v |= (uint64_t)p[i] << (8 * i);
+}
+
+GPUVM_HD void gpuvm_ram_write(uint8_t* p, unsigned size, uint64_t off, bool vol, uint64_t v) {
+#if defined(__CUDA_ARCH__)
+  if (vol) {
+    // Store at global (L2) scope so sibling SMs observe it coherently.
+    if (size == 8 && (off & 7ULL) == 0) {
+      __stcg((unsigned long long*)p, (unsigned long long)v);
+      return;
+    }
+    if (size == 4 && (off & 3ULL) == 0) {
+      __stcg((unsigned int*)p, (unsigned int)v);
+      return;
+    }
+    if (size == 2 && (off & 1ULL) == 0) {
+      __stcg((short*)p, (short)(unsigned short)v);
+      return;
+    }
+    if (size == 1) {
+      __stcg((char*)p, (char)(unsigned char)v);
+      return;
+    }
+    for (unsigned i = 0; i < size; ++i)
+      __stcg((char*)(p + i), (char)(unsigned char)((v >> (8 * i)) & 0xFF));
+    return;
   }
-  out = v;
+#else
+  (void)vol;
+#endif
+  if (size == 1) {
+    p[0] = (uint8_t)v;
+  } else if (size == 2 && (off & 1ULL) == 0) {
+    uint16_t x = (uint16_t)v;
+    __builtin_memcpy(p, &x, 2);
+  } else if (size == 4 && (off & 3ULL) == 0) {
+    uint32_t x = (uint32_t)v;
+    __builtin_memcpy(p, &x, 4);
+  } else if (size == 8 && (off & 7ULL) == 0) {
+    __builtin_memcpy(p, &v, 8);
+  } else {
+    for (unsigned i = 0; i < size; ++i) p[i] = (uint8_t)((v >> (8 * i)) & 0xFF);
+  }
+}
+
+GPUVM_HD bool pa_read(const A64State& s, uint64_t pa, unsigned size, uint64_t& out) {
+  if (!pa_in_ram(s, pa, size)) return false;
+  uint64_t off = pa - s.ram_base;
+  gpuvm_ram_read(s.ram + off, size, off, s.smp_active != 0, out);
   return true;
 }
 
@@ -728,27 +801,7 @@ GPUVM_HD bool pa_write(A64State& s, uint64_t pa, unsigned size, uint64_t v) {
     }
   }
   uint8_t* p = s.ram + off;
-  if (size == 1) {
-    p[0] = (uint8_t)v;
-    return true;
-  }
-  if (size == 2 && (off & 1ULL) == 0) {
-    uint16_t x = (uint16_t)v;
-    __builtin_memcpy(p, &x, 2);
-    return true;
-  }
-  if (size == 4 && (off & 3ULL) == 0) {
-    uint32_t x = (uint32_t)v;
-    __builtin_memcpy(p, &x, 4);
-    return true;
-  }
-  if (size == 8 && (off & 7ULL) == 0) {
-    __builtin_memcpy(p, &v, 8);
-    return true;
-  }
-  for (unsigned i = 0; i < size; ++i) {
-    p[i] = (uint8_t)((v >> (8 * i)) & 0xFF);
-  }
+  gpuvm_ram_write(p, size, off, s.smp_active != 0, v);
   return true;
 }
 
@@ -1072,7 +1125,7 @@ GPUVM_NOINLINE bool a64_fetch_slow(A64State& s, uint64_t va, uint32_t& inst) {
   if (pa_in_ram(s, line_pa, A64State::ICACHE_LINE_BYTES)) {
 #if defined(__CUDA_ARCH__)
     const uint8_t* srcp = s.ram + (line_pa - s.ram_base);
-    if ((((uintptr_t)srcp) & 15u) == 0 && (((uintptr_t)s.icache_words[li]) & 15u) == 0) {
+    if (!s.smp_active && ((((uintptr_t)srcp) & 15u) == 0 && (((uintptr_t)s.icache_words[li]) & 15u) == 0)) {
       const uint4* src = reinterpret_cast<const uint4*>(srcp);
       uint4* dst = reinterpret_cast<uint4*>(s.icache_words[li]);
       for (unsigned i = 0; i < A64State::ICACHE_LINE_BYTES / 16; ++i) dst[i] = src[i];

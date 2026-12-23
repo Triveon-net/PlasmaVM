@@ -64,17 +64,23 @@ DefaultTimeoutStartSec=600s
 DefaultTimeoutStopSec=120s
 CONF
 
+# The kernels ship virtio-blk/net/rng, ext4 and devtmpfs built-in; old distro
+# modules in the cloud image never match the GPUVM kernel and only make
+# modprobe/udev burn minutes on version-magic errors.
+rm -rf "$R/lib/modules"
+
 # systemd-networkd waits for udev to initialize net devices. On very slow boots
 # coldplug is a multi-minute bottleneck (and can miss virtio-net), so skip the
-# generic coldplug and just poke the net devices via their sysfs uevent files
-# (a non-blocking root oneshot) right before networkd starts.
+# generic coldplug and just poke the devices we have via their sysfs uevent
+# files (a non-blocking root oneshot) right before networkd starts. The tty
+# poke is required for serial-getty@ttyAMA0's dev-ttyAMA0.device dependency.
 cat > "$R/etc/systemd/system/gpuvm-net-udev.service" <<'UNIT'
 [Unit]
 Description=GPUVM net udev init
 After=systemd-udevd.service
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'for u in /sys/class/net/*/uevent; do echo add > "$u"; done'
+ExecStart=/bin/sh -c 'for u in /sys/class/net/*/uevent /sys/class/tty/ttyAMA0/uevent /sys/block/vda/uevent; do [ -w "$u" ] && echo add > "$u"; done'
 UNIT
 mkdir -p "$R/etc/systemd/system/systemd-networkd.service.d"
 cat > "$R/etc/systemd/system/systemd-networkd.service.d/10-gpuvm-udev.conf" <<'CONF'
@@ -89,12 +95,23 @@ mkdir -p "$R/etc/systemd/system"
 for unit in \
   apparmor.service \
   snapd.service snapd.seeded.service snapd.apparmor.service snapd.socket \
+  snapd.autoimport.service snapd.core-fixup.service \
+  snapd.recovery-chooser-trigger.service \
   lxd-agent.service open-vm-tools.service pollinate.service \
   update-notifier-download.service update-notifier-download.timer \
   esm-cache.service apt-daily.service apt-daily.timer \
-  apt-daily-upgrade.service apt-daily-upgrade.timer unattended-upgrades.service; do
+  apt-daily-upgrade.service apt-daily-upgrade.timer unattended-upgrades.service \
+  multipath-tools.service multipathd.service multipathd.socket \
+  lvm2-monitor.service dm-event.socket; do
   ln -sf /dev/null "$R/etc/systemd/system/$unit"
 done
+# Snap squashfs mounts and snapd leftovers are dead weight without snapd and
+# make local-fs.target wait for devices that do not exist.
+rm -f "$R"/etc/systemd/system/snap*.mount "$R"/etc/systemd/system/snap*.service \
+  "$R"/etc/systemd/system/snap*.socket "$R"/etc/systemd/system/*.wants/snap*.mount \
+  "$R"/etc/systemd/system/*.wants/snap*.service "$R"/etc/systemd/system/*.wants/snap*.socket
+rm -rf "$R/etc/systemd/system/snapd.mounts.target.wants"
+ln -sf /dev/null "$R/etc/systemd/system/snapd.mounts.target"
 
 # Interactive serial console on the PL011 UART (ttyAMA0). This is the guest
 # console exposed by the web panel (WebSocket terminal).

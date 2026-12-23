@@ -18,19 +18,15 @@ ROOTFS_DIR="${ROOTFS_DIR:?set ROOTFS_DIR to an extracted Ubuntu arm64 rootfs}"
 BUSYBOX_BIN="${BUSYBOX_BIN:?set BUSYBOX_BIN to a static aarch64 busybox}"
 OUT="${OUT:-$ROOT/guest/initrd.cpio.gz}"
 
-MODDIR="$(find "$ROOTFS_DIR/lib/modules" -mindepth 1 -maxdepth 1 -type d | head -n1)"
-if [ -z "${MODDIR:-}" ]; then
-  echo "error: no kernel modules under $ROOTFS_DIR/lib/modules" >&2
-  exit 1
-fi
+MODDIR="$(find "$ROOTFS_DIR/lib/modules" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | head -n1 || true)"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-mkdir -p "$TMP"/{bin,dev,proc,sys,newroot,lib/modules}
+mkdir -p "$TMP"/{bin,dev,proc,sys,newroot}
 cp "$BUSYBOX_BIN" "$TMP/bin/busybox"
 chmod +x "$TMP/bin/busybox"
-# BusyBox applet symlinks (sh, insmod, mount, switch_root, date, chroot, ...).
+# BusyBox applet symlinks (sh, mount, switch_root, chroot, date, ...).
 QEMU="${QEMU:-$ROOT/.tools/root/usr/bin/qemu-aarch64-static}"
 if [ -x "$QEMU" ]; then
   "$QEMU" "$TMP/bin/busybox" --list 2>/dev/null | while read -r applet; do
@@ -38,18 +34,10 @@ if [ -x "$QEMU" ]; then
     ln -sf busybox "$TMP/bin/$applet"
   done
 else
-  for applet in sh ash mount umount insmod mknod switch_root chroot date sleep ls cat echo poweroff reboot; do
+  for applet in sh ash mount umount mknod switch_root chroot date sleep ls cat echo poweroff reboot; do
     ln -sf busybox "$TMP/bin/$applet"
   done
 fi
-
-find "$MODDIR" \( \
-  -path '*/drivers/block/virtio_blk.ko' -o \
-  -path '*/drivers/net/virtio_net.ko' -o \
-  -path '*/drivers/net/net_failover.ko' -o \
-  -path '*/net/core/failover.ko' -o \
-  -path '*/drivers/char/hw_random/virtio-rng.ko' \
-  \) -exec cp {} "$TMP/lib/modules/" \;
 
 cp "$ROOT/guest/initrd-init.sh" "$TMP/init"
 chmod +x "$TMP/init"

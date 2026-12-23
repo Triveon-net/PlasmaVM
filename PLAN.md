@@ -691,3 +691,17 @@ N vCPUs im DTB und N gestarteten GICv3-Redistributoren. Maximalwert ist 4096.
   `GPUVM_IRQDBG` sind env-guarded dokumentiert/enthalten.
 - **Tests:** `scripts/run_isa_tests.sh`: 13/13 passed (inkl. Bench: GPU ~2,5 MIPS VRAM,
   ~1,7 MIPS zero-copy im reinen ALU-Bench).
+
+## Stand: SMP-Kohärenz auf der GPU + aufgeräumtes Guest-Image
+
+- **GPU-L1-Kohärenz für Multi-vCPU:** Jede vCPU läuft als eigener CUDA-Block auf einem
+  eigenen SM. Plain Global-Loads werden im per-SM-L1 gecacht, der nicht SM-übergreifend
+  kohärent ist; bei >1 vCPU lasen Geschwister-vCPUs stale Locks/Page-Tables/Stackdaten
+  (EL0-Segfaults, RCU-Stalls). Guest-RAM-Zugriffe laufen bei `smp_active` jetzt über
+  `ld.global.cg`/`st.global.cg` (L2-kohärent, cachebar; `__ldcg`/`__stcg`), Single-vCPU
+  behält den L1-Fast-Path. (Ein `volatile`-Versuch war korrekt, aber über PCIe viel zu langsam.)
+- **Rootfs/Initrd aufgeräumt:** ungültige `DefaultDeviceTimeoutSec`-Zeile entfernt,
+  Snap-Mounts/-Services und LVM/Multipath/Cloud-Reste gemaskt, Udev-Poke für
+  `ttyAMA0`/`vda`/Netz (damit `dev-ttyAMA0.device` und `serial-getty` nicht 10 min hängen),
+  `/lib/modules`-Mismatch entfernt; Initrd lädt keine veralteten `.ko`-Module mehr
+  (virtio/ext4/devtmpfs sind built-in). `guest/initrd.cpio.gz` wird per Skript gebaut.

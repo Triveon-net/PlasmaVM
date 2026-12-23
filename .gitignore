@@ -32,3 +32,6 @@ hv/*.o
 guest/Image
 
 gpu/gpuvm-sys
+
+# Built guest initramfs (rebuild with scripts/build_guest_initrd.sh)
+guest/initrd.cpio.gz

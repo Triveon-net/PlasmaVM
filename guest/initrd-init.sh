@@ -16,8 +16,7 @@ for arg in $(cat /proc/cmdline); do
   esac
 done
 
-echo "GPUVM initramfs: loading virtio_blk"
-insmod /lib/modules/virtio_blk.ko
+echo "GPUVM initramfs: waiting for virtio block device"
 i=0
 while [ ! -b /dev/vda ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
 ls -l /dev/vda
@@ -26,12 +25,7 @@ mkdir -p /newroot
 mount -t ext4 -o rw /dev/vda /newroot
 if [ $? -ne 0 ]; then echo "MOUNT FAILED"; poweroff -f; sleep 5; fi
 
-# virtio-net needs failover + net_failover; loading it here means eth0 exists
-# before udev/networkd start, so DHCP works even on very slow emulated boots.
-insmod /lib/modules/failover.ko 2>/dev/null || true
-insmod /lib/modules/net_failover.ko 2>/dev/null || true
-insmod /lib/modules/virtio_net.ko && echo "GPUVM initramfs: virtio_net loaded"
-insmod /lib/modules/virtio-rng.ko 2>/dev/null || true
+# virtio-net, virtio-rng, ext4 and devtmpfs are built into the GPUVM kernel.
 
 # Keep systemd-resolved's expected /etc/resolv.conf layout.
 ln -sf ../run/systemd/resolve/stub-resolv.conf /newroot/etc/resolv.conf
