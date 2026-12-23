@@ -198,6 +198,16 @@ struct Gic {
     return u;
   }
 
+  // Acknowledge a specific IRQ (used when syncing the device-side ICC model).
+  void ack_irq(unsigned cpu, unsigned irq) {
+    if (cpu >= cpus.size() || irq >= GIC_MAX_IRQ) return;
+    GicCpu& c = cpus[cpu];
+    uint32_t b = bit_of(irq);
+    if (irq < 32) c.pending[irq >> 5] &= ~b;
+    else spi_pending[irq >> 5] &= ~b;
+    c.active[irq >> 5] |= b;
+  }
+
   void eoi(unsigned cpu, unsigned irq) {
     if (irq >= GIC_MAX_IRQ || cpu >= cpus.size()) return;
     GicCpu& c = cpus[cpu];

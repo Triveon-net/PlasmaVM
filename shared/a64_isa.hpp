@@ -161,6 +161,24 @@ struct A64State {
   uint64_t vgic_val;
   uint64_t vgic_rdata;
   uint64_t vgic_pc;
+  // Device-side GICv3 CPU-interface shadow. When local_vgic is set (GPU
+  // runner), the common ICC_*_EL1 accesses are emulated inside the vCPU
+  // without a host round-trip; the host syncs pending IRQs and ack/EOI/DIR
+  // state at slice boundaries.
+  uint32_t local_vgic;
+  uint32_t vgic_pending;
+  uint32_t vgic_ack;
+  uint32_t vgic_eoi;
+  uint32_t vgic_dir;
+  uint32_t vgic_pmr;
+  uint32_t vgic_bpr1;
+  uint32_t vgic_bpr0;
+  uint32_t vgic_ctlr;
+  uint32_t vgic_sre;
+  uint32_t vgic_igrpen0;
+  uint32_t vgic_igrpen1;
+  uint32_t vgic_ap0r0;
+  uint32_t vgic_ap1r0;
   // 32 x 128-bit FP/SIMD registers (scalar subset uses vlo; Q uses vhi too).
   uint64_t vlo[32];
   uint64_t vhi[32];
@@ -290,6 +308,20 @@ GPUVM_HD void a64_init(A64State& s) {
   s.vgic_val = 0;
   s.vgic_rdata = 0;
   s.vgic_pc = 0;
+  s.local_vgic = 0;
+  s.vgic_pending = 1023u;
+  s.vgic_ack = 0xFFFFFFFFu;
+  s.vgic_eoi = 0xFFFFFFFFu;
+  s.vgic_dir = 0xFFFFFFFFu;
+  s.vgic_pmr = 0xFFu;
+  s.vgic_bpr1 = 0u;
+  s.vgic_bpr0 = 0u;
+  s.vgic_ctlr = (4u << 8) | (1u << 11);
+  s.vgic_sre = 1u;
+  s.vgic_igrpen0 = 0u;
+  s.vgic_igrpen1 = 0u;
+  s.vgic_ap0r0 = 0u;
+  s.vgic_ap1r0 = 0u;
   for (int i = 0; i < 32; ++i) {
     s.vlo[i] = 0;
     s.vhi[i] = 0;
@@ -3726,6 +3758,50 @@ GPUVM_HD bool a64_step(A64State& s) {
       else if (syskey == sysreg_key(3, 0, 12, 8, 3)) vreg = VGIC_BPR0;
       else if (syskey == sysreg_key(3, 0, 12, 8, 4)) vreg = VGIC_AP0R0;
       else if (syskey == sysreg_key(3, 0, 12, 9, 0)) vreg = VGIC_AP1R0;
+      if (vreg != VGIC_NONE && s.sys_mode && s.local_vgic &&
+          vreg != VGIC_SGI1R && vreg != VGIC_ASGI1R && vreg != VGIC_SGI0R) {
+        uint64_t val = L ? 0ULL : read_gpr(s, rt, false, true);
+        uint64_t out = 0;
+        switch (vreg) {
+          case VGIC_PMR: if (L) out = s.vgic_pmr; else s.vgic_pmr = (uint32_t)val & 0xFFu; break;
+          case VGIC_BPR1: if (L) out = s.vgic_bpr1; else s.vgic_bpr1 = (uint32_t)val & 7u; break;
+          case VGIC_BPR0: if (L) out = s.vgic_bpr0; else s.vgic_bpr0 = (uint32_t)val & 7u; break;
+          case VGIC_CTLR:
+            if (L) out = s.vgic_ctlr;
+            else s.vgic_ctlr = ((uint32_t)val & 0xFFFFu) | (4u << 8) | (1u << 11);
+            break;
+          case VGIC_SRE: if (L) out = s.vgic_sre; else s.vgic_sre = (uint32_t)val & 7u; break;
+          case VGIC_IGRPEN0: if (L) out = s.vgic_igrpen0; else s.vgic_igrpen0 = (uint32_t)val & 1u; break;
+          case VGIC_IGRPEN1: if (L) out = s.vgic_igrpen1; else s.vgic_igrpen1 = (uint32_t)val & 1u; break;
+          case VGIC_AP0R0: if (L) out = s.vgic_ap0r0; else s.vgic_ap0r0 = (uint32_t)val; break;
+          case VGIC_AP1R0: if (L) out = s.vgic_ap1r0; else s.vgic_ap1r0 = (uint32_t)val; break;
+          case VGIC_IAR1: case VGIC_IAR0:
+            if (L) {
+              uint32_t q = s.vgic_pending;
+              if (q != 1023u) {
+                s.vgic_ack = q;
+                s.vgic_pending = 1023u;
+              }
+              out = q;
+            }
+            break;
+          case VGIC_EOIR1: case VGIC_EOIR0:
+            if (!L) s.vgic_eoi = (uint32_t)(val & 0xFFFFFFu);
+            break;
+          case VGIC_DIR:
+            if (!L) s.vgic_dir = (uint32_t)(val & 0xFFFFFFu);
+            break;
+          case VGIC_HPPIR1: case VGIC_HPPIR0:
+            if (L) out = s.vgic_pending;
+            break;
+          case VGIC_RPR:
+            if (L) out = 0xFFu;
+            break;
+          default: break;
+        }
+        if (L) write_gpr(s, rt, out, false, true);
+        return true;
+      }
       if (vreg != VGIC_NONE && s.sys_mode) {
         if (s.vgic_done && s.vgic_pc == cur_pc) {
           bool done_write = s.vgic_write != 0;

@@ -226,6 +226,9 @@ bool HvVm::psci(A64State& cs) {
           st.running = 1;
           ret = 0;
         }
+        if (getenv("GPUVM_PSCIDBG"))
+          fprintf(stderr, "hv: psci CPU_ON target=0x%llx tcpu=%u ret=%lld\n",
+                  (unsigned long long)target, tcpu, (long long)ret);
         break;
       }
       case 4: { // AFFINITY_INFO: 0 = ON, 1 = OFF
@@ -262,6 +265,35 @@ bool HvVm::psci(A64State& cs) {
 
 // Periodic host-side servicing: timers, slirp sockets, GIC -> vCPU IRQ line.
 
+void HvVm::sync_vgic(int cpu) {
+  A64State& s = vcpu(cpu);
+  if (!s.local_vgic) return;
+  Gic& g = m.gic;
+  if (cpu < 0 || (unsigned)cpu >= g.cpus.size()) return;
+  GicCpu& c = g.cpus[cpu];
+  c.pmr = s.vgic_pmr & 0xFFu;
+  c.bpr = s.vgic_bpr1 & 7u;
+  c.abpr = s.vgic_bpr0 & 7u;
+  c.icc_ctlr = (s.vgic_ctlr & 0xFFFFu) | (4u << 8) | (1u << 11);
+  c.sre = s.vgic_sre & 7u;
+  c.igrpen0 = s.vgic_igrpen0 & 1u;
+  c.igrpen1 = s.vgic_igrpen1 & 1u;
+  c.ctl = (c.igrpen1 ? 3u : 0u) | (c.igrpen0 ? 1u : 0u);
+  const uint32_t NONE = 0xFFFFFFFFu;
+  if (s.vgic_ack != NONE) {
+    g.ack_irq((unsigned)cpu, s.vgic_ack);
+    s.vgic_ack = NONE;
+  }
+  if (s.vgic_eoi != NONE) {
+    if ((c.icc_ctlr & 2u) == 0) g.eoi((unsigned)cpu, s.vgic_eoi);
+    s.vgic_eoi = NONE;
+  }
+  if (s.vgic_dir != NONE) {
+    g.deactivate((unsigned)cpu, s.vgic_dir);
+    s.vgic_dir = NONE;
+  }
+}
+
 void HvVm::tick_events(int cpu, uint64_t step_phase) {
   uint64_t ns = hv_now_ns() - t0;
   m.update_timer(vcpu(cpu), cpu, ns);
@@ -271,6 +303,10 @@ void HvVm::tick_events(int cpu, uint64_t step_phase) {
   (void)step_phase;
 #endif
   m.sync_irq(vcpu(cpu), cpu);
+  if (vcpu(cpu).local_vgic) {
+    int irq = m.gic.highest_pending((unsigned)cpu);
+    vcpu(cpu).vgic_pending = (irq == 1023) ? 1023u : (uint32_t)irq;
+  }
 }
 
 // Handles a trap reported by the vCPU step loop. Returns false when the VM

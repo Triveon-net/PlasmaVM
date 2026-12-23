@@ -202,6 +202,9 @@ int main(int argc, char** argv) {
     return rc;
   }
   const int nvcpus = opt.vcpus;
+  // GPU runner: emulate the hot GICv3 CPU-interface registers inside the vCPU
+  // and sync pending/ack/eoi state with the host GIC at slice boundaries.
+  for (int i = 0; i < nvcpus; ++i) vm.vcpu(i).local_vgic = 1u;
 
   // VRAM page cache for guest RAM (opt-in). Guest RAM stays canonical in host
   // RAM; only dirty pages are refreshed/written back at each slice boundary.
@@ -346,6 +349,7 @@ int main(int argc, char** argv) {
         vm.vcpu(i) = hostStates[(size_t)k];
         vm.vcpu(i).ram = hostRam;
         vm.vcpu(i).dirty_map = nullptr;
+        vm.sync_vgic(i);
       }
     }
 

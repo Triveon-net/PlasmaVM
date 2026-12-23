@@ -179,6 +179,8 @@ struct HvVm {
 
   int init();
   void tick_events(int cpu, uint64_t step_phase);
+  // Apply guest-side ICC_* state synchronisation for the local GICv3 shadow.
+  void sync_vgic(int cpu);
   bool handle_trap(int cpu);
   bool psci(A64State& cs);
   void finish_stats(const char* label, uint64_t steps, double vcpu_ms, double wall_ms,
