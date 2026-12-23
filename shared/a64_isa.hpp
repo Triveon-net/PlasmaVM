@@ -1108,6 +1108,41 @@ GPUVM_NOINLINE bool mem_read1(A64State& s, uint64_t va, unsigned size, uint64_t&
     return true;
   }
   if (s.sys_mode) {
+    // Accesses crossing a 4 KiB page boundary must translate both pages; the
+    // physical pages backing consecutive virtual pages are not contiguous.
+    if (size > 1u && ((unsigned)(va & 0xFFFULL) + size) > 0x1000u) {
+      unsigned first = (unsigned)(0x1000ULL - (va & 0xFFFULL));
+      uint64_t pa1 = va;
+      uint64_t pa2 = va + first;
+      if (s.sctlr_el1 & 1ULL) {
+        uint32_t dfsc = 0;
+        if (!a64_translate(s, va, false, false, pa1, dfsc)) {
+          a64_data_abort(s, va, size, false, dfsc);
+          s.trap = TRAP_EXC_HANDLED;
+          return false;
+        }
+        if (!a64_translate(s, pa2, false, false, pa2, dfsc)) {
+          a64_data_abort(s, va + first, size, false, dfsc);
+          s.trap = TRAP_EXC_HANDLED;
+          return false;
+        }
+      }
+      if (pa_in_ram(s, pa1, first) && pa_in_ram(s, pa2, size - first)) {
+        uint64_t lo = 0, hi = 0;
+        if (!pa_read(s, pa1, first, lo)) return false;
+        if (!pa_read(s, pa2, size - first, hi)) return false;
+        out = lo | (hi << (8u * first));
+        return true;
+      }
+      s.trap = TRAP_MMIO;
+      s.mmio_va = va;
+      s.mmio_pa = pa1;
+      s.mmio_size = size;
+      s.mmio_write = 0;
+      s.mmio_val = 0;
+      s.mmio_done = 0;
+      return false;
+    }
     uint64_t pa = va;
     if (s.sctlr_el1 & 1ULL) {
       uint32_t dfsc = 0;
@@ -1180,6 +1215,38 @@ GPUVM_NOINLINE bool mem_write1(A64State& s, uint64_t va, unsigned size, uint64_t
     return true;
   }
   if (s.sys_mode) {
+    if (size > 1u && ((unsigned)(va & 0xFFFULL) + size) > 0x1000u) {
+      unsigned first = (unsigned)(0x1000ULL - (va & 0xFFFULL));
+      uint64_t pa1 = va;
+      uint64_t pa2 = va + first;
+      if (s.sctlr_el1 & 1ULL) {
+        uint32_t dfsc = 0;
+        if (!a64_translate(s, va, true, false, pa1, dfsc)) {
+          a64_data_abort(s, va, size, true, dfsc);
+          s.trap = TRAP_EXC_HANDLED;
+          return false;
+        }
+        if (!a64_translate(s, pa2, true, false, pa2, dfsc)) {
+          a64_data_abort(s, va + first, size, true, dfsc);
+          s.trap = TRAP_EXC_HANDLED;
+          return false;
+        }
+      }
+      if (pa_in_ram(s, pa1, first) && pa_in_ram(s, pa2, size - first)) {
+        uint64_t lo = v & ones(first * 8u);
+        uint64_t hi = v >> (8u * first);
+        if (!pa_write(s, pa1, first, lo)) return false;
+        return pa_write(s, pa2, size - first, hi);
+      }
+      s.trap = TRAP_MMIO;
+      s.mmio_va = va;
+      s.mmio_pa = pa1;
+      s.mmio_size = size;
+      s.mmio_write = 1;
+      s.mmio_val = v;
+      s.mmio_done = 0;
+      return false;
+    }
     uint64_t pa = va;
     if (s.sctlr_el1 & 1ULL) {
       uint32_t dfsc = 0;
